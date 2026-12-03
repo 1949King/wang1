@@ -47,7 +47,7 @@
     "symbol:app/modules/lego/plugin_store.py:init_official_items": "989b4308f0cf74e2",
     "symbol:app/modules/lego/plugin_store.py:_resolve_plugin_path": "5c7b1fe2c933aaf1",
     "marker:app/modules/lego/plugin_store.py:plugin-store-catalog:official": "cfe2c89106b6f994",
-    "file:vendor/packages/canvas-core/src/riggedHumanoid.ts": "5686364e162621bd",
+    "file:vendor/packages/canvas-core/src/riggedHumanoid.ts": "7156970f2dbc762d",
     "file:vendor/packages/canvas-core/src/Stage3D.tsx": "8d2217029cecbf45",
     "file:vendor/packages/canvas-core/src/stage3dArtifacts.ts": "3e36e5ed70c9b241",
     "file:vendor/packages/canvas-core/src/stage3dArtifacts.test.ts": "f176235b748bffd7",

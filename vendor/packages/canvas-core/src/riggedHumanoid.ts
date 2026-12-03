@@ -564,22 +564,22 @@ export const MOTION_IDLE_SWAY: MotionPreset = {
   ],
 };
 
-/** 挥手打招呼：右臂举起、上臂内旋往复带动前臂左右摆 + 头保持不动 + 躯干微前倾（单次循环 ≈ 2.4s；2026-12-03 修：旧关键帧手臂数值每帧相同） */
+/** 挥手打招呼：右臂举到头侧、前臂左右摆动 + 头保持不动 + 躯干微前倾（单次循环 ≈ 2.4s；2026-12-03 修：旧关键帧手臂数值每帧相同；二修：不再扭转上臂） */
 export const MOTION_WAVE_HELLO: MotionPreset = {
   id: "wave_hello",
   label: "挥手打招呼",
   duration: 2400,
   easeFn: easeOutBack,
   keyframes: [
-    { t: 0,    pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
-    { t: 600,  pose: { rShoulderX: -60, rShoulderY: 40,  rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
-    { t: 1200, pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
-    { t: 1800, pose: { rShoulderX: -60, rShoulderY: 40,  rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
-    { t: 2400, pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
+    { t: 0,    pose: { rShoulderZ: -90, rElbowX: 60, headY: 0, spineX: 3 } },
+    { t: 600,  pose: { rShoulderZ: -140, rElbowX: 110, headY: 0, spineX: 3 } },
+    { t: 1200, pose: { rShoulderZ: -90, rElbowX: 60, headY: 0, spineX: 3 } },
+    { t: 1800, pose: { rShoulderZ: -140, rElbowX: 110, headY: 0, spineX: 3 } },
+    { t: 2400, pose: { rShoulderZ: -90, rElbowX: 60, headY: 0, spineX: 3 } },
   ],
 };
 
-/** 下蹲起身：髋后坐 → 膝屈 → 躯干前倾配平 → 蹬伸起身（符合深蹲力学，不后仰） */
+/** 下蹲起身：髋后坐 → 膝屈 → 躯干前倾配平 → 蹬伸起身（符合深蹲力学，不后仰）；头随躯干略低约四成，不强行保持水平（2026-12-03） */
 export const MOTION_SQUAT_RISE: MotionPreset = {
   id: "squat_rise",
   label: "下蹲起身",
@@ -598,7 +598,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 2,
         abdomenX: 2,
         spineX: 2,
-        headX: -4,
+        headX: -2,
         lShoulderX: -8,
         rShoulderX: -8,
         lElbowX: 12,
@@ -617,7 +617,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 14,
         abdomenX: 14,
         spineX: 10,
-        headX: -24,
+        headX: -14,
         lShoulderX: -28,
         rShoulderX: -28,
         lShoulderZ: 12,
@@ -638,7 +638,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 26,
         abdomenX: 20,
         spineX: 14,
-        headX: -34,
+        headX: -20,
         lShoulderX: -36,
         rShoulderX: -36,
         lShoulderZ: 16,
@@ -659,7 +659,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 26,
         abdomenX: 20,
         spineX: 14,
-        headX: -34,
+        headX: -20,
         lShoulderX: -36,
         rShoulderX: -36,
         lShoulderZ: 16,
@@ -680,7 +680,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 12,
         abdomenX: 10,
         spineX: 8,
-        headX: -18,
+        headX: -11,
         lShoulderX: -22,
         rShoulderX: -22,
         lShoulderZ: 10,
@@ -701,7 +701,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 2,
         abdomenX: 2,
         spineX: 2,
-        headX: -4,
+        headX: -2,
         lShoulderX: -8,
         rShoulderX: -8,
         lElbowX: 12,
