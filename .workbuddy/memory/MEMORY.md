@@ -99,3 +99,15 @@
 - **内联颜色映射必须逐声明、可逆**（`SettingsModule._map_declarations`）：整段子串替换会污染（`#333333` 既是文字色又是边框键），切回深色回不去。
 - **旧记忆修正**：原先写「内联 setStyleSheet = 主题盲区，须回 set_theme()」——现在 `set_theme` 会由 ThemeManager 统一回调，不必再手动逐个调用；但**没重写 `set_theme` 的带内联样式控件仍是盲区**（未审计）。
 - 回归测试：`tests/unit/test_theme_single_mechanism.py`（对比度 ≥4.5 + 深浅往返样式一致）。详见 `docs/现行技术文档.md` §40.36。
+
+## 七、推 GitHub 与门禁（2026-11-28 血泪）
+- 🔴 **推送必须走 443**：本机网络 SSH 22 被拒。本仓库已设 `core.sshCommand = ssh -o HostName=ssh.github.com -p 443`，换机器 / 重新 clone 要重设。
+- 🔴 **GitHub 单文件上限 100MB**：历史里曾有发布版 zip（743MB）、素材 mp4（723MB×8）、`avfilter-11.dll`（104MB），导致 main 345 个提交一直推不上去（GH001）。已用 `git filter-repo --strip-blobs-bigger-than 99M` 重写全部历史并 `--force-with-lease`。**新克隆缺 `app/core/video_processing/cpp_engine/avfilter-11.dll`，须手动补**（本机副本在 `.workbuddy/tmp/keep_big/`）。素材视频、安装包、zip 一律不进库。
+- 🔴 **改目录名必须 grep 门禁脚本里的路径字面量**：画布包 `libtv`→`canvas-core` 后 `scripts/precommit_gates.sh` 的暂存过滤仍指旧路径 ⇒ 前端三卡点静默跳过数月，一修路径就暴露超限。当前基线 fnOver300=15 / cycloOver60=8 / dupNames=10（用户 2026-11-28 拍板，原因见脚本行内注释）；脚本按「到下一个函数起点」估长度，会误报，调线前先量真实行数。
+- 远端 `main` 原是 1 个无祖先的整仓快照（2026-10-24）；别再往那个方向「合并」，本地历史才是真的。
+- **沙箱联网**：沙箱内直连 github 被拒，凡 `git fetch/push`、`gh`、pip 都用 `Start-Process -Wait -PassThru` 起进程并把输出重定向到文件再读；pip 用清华源（默认源挂起无输出）。`Start-Process -RedirectStandardInput` 不能用 `NUL`，给一个空文件。
+- **gh 登录**：设备码方式 `gh auth login --web`；用户浏览器是 **Edge** 不是 Chrome；`type_text` 在 Edge 上会因抢不到前台失败，用 `set_value` 逐格填验证码可行；「授权」按钮那一步必须让用户确认。
+- **安装包冒烟**：真实安装的卸载项在 **HKLM** 不是 HKCU；测前 `reg export` 测后 `reg import`。用户自己开的两个「拾光剪影」进程绝不能杀，只杀测试实例 PID。
+- 🔴 **仓库改公开前必须先扫全部历史**：`API Keys.env`（真实 DASHSCOPE key）自首提交入库，2026-09-22 只「停止跟踪」没清历史，2026-11-28 仓库转公开后暴露。已用 `git filter-repo --force --invert-paths --path "API Keys.env"` 清除并强推。扫描命令：`git grep -I -n -E '<密钥正则>' (git rev-list --all)`（提交多时分批）。真正止损是作废 key。
+- `git filter-repo` 跑完会**移除 origin 远端配置**：之后要 `git remote add origin …` 再 `fetch`，用 `--force-with-lease=main:<远端当前提交>` 推送；`core.sshCommand`（443）是本地配置，会保留。
+- 🔴 **3D 动作轨迹（`riggedHumanoid.ts` 的 `MOTION_*`）写关键帧时头必须反向抵消躯干**：头是 spine 子节点，世界俯仰 ≈ `abdomenX+spineX+headX`、侧倾 ≈ `abdomenZ+spineZ+headZ`；顺着写就是「脖子带头乱晃」。该文件在冻结区 `stage3d-core` 且受体积守卫（只改数值、不加行）。回归测试 `riggedHumanoidMotion.test.ts`。

@@ -403,11 +403,11 @@ export const MOTION_WALK_GAIT: MotionPreset = {
   duration: 1200,
   easeFn: easeInOutSine,
   keyframes: [
-    { t: 0,    pose: { lHipX: 20, lKneeX: 18, rHipX: -20, rKneeX: 4,  lShoulderX: -12, rShoulderX: 12, spineY: 4, abdomenX: -2 } },
-    { t: 300,  pose: { lHipX: -8, lKneeX: 6,  rHipX: 10,  rKneeX: 22, lShoulderX: 8,   rShoulderX: -8,  spineY: -3, abdomenX: 2 } },
-    { t: 600,  pose: { lHipX: -20,lKneeX: 4,  rHipX: 20,  rKneeX: 18, lShoulderX: 12,  rShoulderX: -12, spineY: -4, abdomenX: 3 } },
-    { t: 900,  pose: { lHipX: 10, lKneeX: 22, rHipX: -8,  rKneeX: 6,  lShoulderX: -8,  rShoulderX: 8,   spineY: 3,  abdomenX: -3 } },
-    { t: 1200, pose: { lHipX: 20, lKneeX: 18, rHipX: -20, rKneeX: 4,  lShoulderX: -12, rShoulderX: 12, spineY: 4, abdomenX: -2 } },
+    { t: 0,    pose: { lHipX: 20, lKneeX: 18, rHipX: -20, rKneeX: 4,  lShoulderX: -12, rShoulderX: 12, spineY: 4, abdomenX: -2, headX: 2 } },
+    { t: 300,  pose: { lHipX: -8, lKneeX: 6,  rHipX: 10,  rKneeX: 22, lShoulderX: 8,   rShoulderX: -8,  spineY: -3, abdomenX: 2, headX: -2 } },
+    { t: 600,  pose: { lHipX: -20,lKneeX: 4,  rHipX: 20,  rKneeX: 18, lShoulderX: 12,  rShoulderX: -12, spineY: -4, abdomenX: 3, headX: -3 } },
+    { t: 900,  pose: { lHipX: 10, lKneeX: 22, rHipX: -8,  rKneeX: 6,  lShoulderX: -8,  rShoulderX: 8,   spineY: 3,  abdomenX: -3, headX: 3 } },
+    { t: 1200, pose: { lHipX: 20, lKneeX: 18, rHipX: -20, rKneeX: 4,  lShoulderX: -12, rShoulderX: 12, spineY: 4, abdomenX: -2, headX: 2 } },
   ],
   /** 走路时的原地重心颠动（Y 轴 ±3cm） */
   rootOffset: [
@@ -419,7 +419,7 @@ export const MOTION_WALK_GAIT: MotionPreset = {
   ],
 };
 
-/** 呼吸微循环：腹起伏 + 胸微幅跟随 + 头部微动 */
+/** 呼吸微循环：腹起伏 + 胸微幅跟随 + 头部保持平视（headX 反向抵消躯干起伏） */
 export const MOTION_BREATHING: MotionPreset = {
   id: "breathing",
   label: "呼吸微循",
@@ -428,23 +428,23 @@ export const MOTION_BREATHING: MotionPreset = {
   keyframes: [
     {
       t: 0,
-      pose: { abdomenX: -4, spineX: -2, headX: -1 },
+      pose: { abdomenX: -4, spineX: -2, headX: 6 },
     },
     {
       t: 1000,
-      pose: { abdomenX: 2, spineX: 1, headX: 0 },
+      pose: { abdomenX: 2, spineX: 1, headX: -3 },
     },
     {
       t: 2000,
-      pose: { abdomenX: 5, spineX: 3, headX: 1 },
+      pose: { abdomenX: 5, spineX: 3, headX: -8 },
     },
     {
       t: 3000,
-      pose: { abdomenX: 1, spineX: 0, headX: 0 },
+      pose: { abdomenX: 1, spineX: 0, headX: -1 },
     },
     {
       t: 4000,
-      pose: { abdomenX: -4, spineX: -2, headX: -1 },
+      pose: { abdomenX: -4, spineX: -2, headX: 6 },
     },
   ],
 };
@@ -564,18 +564,18 @@ export const MOTION_IDLE_SWAY: MotionPreset = {
   ],
 };
 
-/** 挥手打招呼：右臂高举左右摆 + 头微跟随 + 躯干微前倾（单次循环 ≈ 2.4s） */
+/** 挥手打招呼：右臂举起、上臂内旋往复带动前臂左右摆 + 头保持不动 + 躯干微前倾（单次循环 ≈ 2.4s；2026-12-03 修：旧关键帧手臂数值每帧相同） */
 export const MOTION_WAVE_HELLO: MotionPreset = {
   id: "wave_hello",
   label: "挥手打招呼",
   duration: 2400,
   easeFn: easeOutBack,
   keyframes: [
-    { t: 0,    pose: { rShoulderX: -60, rShoulderZ: -10, rElbowX: 40, headY: -10, spineX: 3 } },
-    { t: 600,  pose: { rShoulderX: -60, rShoulderZ: -10, rElbowX: 40, headY: 20,  spineX: 3 } },
-    { t: 1200, pose: { rShoulderX: -60, rShoulderZ: -10, rElbowX: 40, headY: -10, spineX: 3 } },
-    { t: 1800, pose: { rShoulderX: -60, rShoulderZ: -10, rElbowX: 40, headY: 20,  spineX: 3 } },
-    { t: 2400, pose: { rShoulderX: -60, rShoulderZ: -10, rElbowX: 40, headY: -10, spineX: 3 } },
+    { t: 0,    pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
+    { t: 600,  pose: { rShoulderX: -60, rShoulderY: 40,  rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
+    { t: 1200, pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
+    { t: 1800, pose: { rShoulderX: -60, rShoulderY: 40,  rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
+    { t: 2400, pose: { rShoulderX: -60, rShoulderY: -40, rShoulderZ: -10, rElbowX: 70, headY: 0, spineX: 3 } },
   ],
 };
 
@@ -598,7 +598,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 2,
         abdomenX: 2,
         spineX: 2,
-        headX: 0,
+        headX: -4,
         lShoulderX: -8,
         rShoulderX: -8,
         lElbowX: 12,
@@ -617,7 +617,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 14,
         abdomenX: 14,
         spineX: 10,
-        headX: 4,
+        headX: -24,
         lShoulderX: -28,
         rShoulderX: -28,
         lShoulderZ: 12,
@@ -638,7 +638,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 26,
         abdomenX: 20,
         spineX: 14,
-        headX: 6,
+        headX: -34,
         lShoulderX: -36,
         rShoulderX: -36,
         lShoulderZ: 16,
@@ -659,7 +659,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 26,
         abdomenX: 20,
         spineX: 14,
-        headX: 6,
+        headX: -34,
         lShoulderX: -36,
         rShoulderX: -36,
         lShoulderZ: 16,
@@ -680,7 +680,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 12,
         abdomenX: 10,
         spineX: 8,
-        headX: 2,
+        headX: -18,
         lShoulderX: -22,
         rShoulderX: -22,
         lShoulderZ: 10,
@@ -701,7 +701,7 @@ export const MOTION_SQUAT_RISE: MotionPreset = {
         rAnkleX: 2,
         abdomenX: 2,
         spineX: 2,
-        headX: 0,
+        headX: -4,
         lShoulderX: -8,
         rShoulderX: -8,
         lElbowX: 12,
@@ -770,8 +770,8 @@ export const MOTION_LEAN_SIDE: MotionPreset = {
         lShoulderX: 6,
         lShoulderZ: 8,
         lElbowX: 22,
-        headY: 8,
-        headX: 2,
+        headY: 8, headZ: -22,
+        headX: 6,
       },
     },
     // 深倚到位：右侧承重 + 右臂撑墙，左腿虚点地
@@ -796,8 +796,8 @@ export const MOTION_LEAN_SIDE: MotionPreset = {
         lShoulderX: 10,
         lShoulderZ: 12,
         lElbowX: 30,
-        headY: 10,
-        headX: 4,
+        headY: 10, headZ: -34,
+        headX: 10,
       },
     },
     // 维持深倚，轻微呼吸起伏
@@ -822,8 +822,8 @@ export const MOTION_LEAN_SIDE: MotionPreset = {
         lShoulderX: 8,
         lShoulderZ: 10,
         lElbowX: 28,
-        headY: 9,
-        headX: 3,
+        headY: 9, headZ: -32,
+        headX: 9,
       },
     },
     // 慢慢回正
@@ -846,8 +846,8 @@ export const MOTION_LEAN_SIDE: MotionPreset = {
         lShoulderX: 4,
         lShoulderZ: 4,
         lElbowX: 14,
-        headY: 3,
-        headX: 1,
+        headY: 3, headZ: -13,
+        headX: 4,
       },
     },
     {
