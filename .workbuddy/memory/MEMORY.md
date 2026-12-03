@@ -111,3 +111,4 @@
 - 🔴 **仓库改公开前必须先扫全部历史**：`API Keys.env`（真实 DASHSCOPE key）自首提交入库，2026-09-22 只「停止跟踪」没清历史，2026-11-28 仓库转公开后暴露。已用 `git filter-repo --force --invert-paths --path "API Keys.env"` 清除并强推。扫描命令：`git grep -I -n -E '<密钥正则>' (git rev-list --all)`（提交多时分批）。真正止损是作废 key。
 - `git filter-repo` 跑完会**移除 origin 远端配置**：之后要 `git remote add origin …` 再 `fetch`，用 `--force-with-lease=main:<远端当前提交>` 推送；`core.sshCommand`（443）是本地配置，会保留。
 - 🔴 **3D 动作轨迹（`riggedHumanoid.ts` 的 `MOTION_*`）写关键帧时头必须反向抵消躯干**：头是 spine 子节点，世界俯仰 ≈ `abdomenX+spineX+headX`、侧倾 ≈ `abdomenZ+spineZ+headZ`；顺着写就是「脖子带头乱晃」。该文件在冻结区 `stage3d-core` 且受体积守卫（只改数值、不加行）。回归测试 `riggedHumanoidMotion.test.ts`。
+- **只改前端时给已安装软件打补丁，不用重新出包**：安装版从 `C:\Program Files\拾光剪影\_internal\vendor\shiguang-canvas\dist` 直接读画布界面。做法：确认软件没在运行 → 把该文件夹原地改名备份（不删）→ 拷入新的 `vendor\shiguang-canvas\dist` → 用 `canvas_runtime.dist_integrity_problem(路径)` 校验返回 `None`。程序本体（Python）改了才必须重新出包。2026-12-03 实操通过，旧文件留在 `dist.bak_20261203`。
