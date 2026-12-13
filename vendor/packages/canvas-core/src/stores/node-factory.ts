@@ -5,6 +5,7 @@
  */
 import type { Node } from "@xyflow/react";
 import { MarkerType } from "@xyflow/react";
+import type { NodeRunStatus } from "../nodeStatus";
 import { uid } from "./project-storage";
 
 /** 节点类型数据定义（从 store.ts 迁入，保持原 export 不变） */
@@ -15,8 +16,17 @@ export type StackImage = { id: string; url: string; createdAt?: string; label?: 
 /** 连线类型 — 由 source/target 节点 kind 自动推断 */
 export type EdgeType = "prompt" | "image" | "video" | "audio" | "data";
 
-/** 节点执行状态 — DAG 执行器运行时填充 */
-export type NodeStatus = "idle" | "generating" | "success" | "failed";
+/**
+ * 节点执行状态 — DAG 执行器运行时填充。
+ *
+ * 2026-12-13（用户授权解冻 canvas-magnetic-intent，仅此类型 + nodes.tsx 徽标映射）：
+ * 4 态 → 9 态（含 queued/postprocess/awaiting_confirm/pending_review/cancelled）。
+ * 9 态定义、合法转移表、后端 stage 映射都在 ../nodeStatus.ts（纯函数、vitest 直测）；
+ * 这里只做**类型真源**，不要在别处再列一遍状态字面量。
+ *
+ * "generating" 保留为历史值：旧工程文件与旧代码仍会写它，读取时用 fromLegacyStatus 归一。
+ */
+export type NodeStatus = NodeRunStatus | "generating";
 
 /**
  * 角色库条目（对接 Python CharacterStore）

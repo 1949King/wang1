@@ -61,6 +61,7 @@ import { ComplianceGate } from "./ComplianceGate";
 import { acceptCompliance, acceptComplianceRemote, decideCompliance, fetchRemoteAcceptance, needsCompliance } from "./complianceStore";
 import { COMPLIANCE_VERSION } from "./complianceDoc";
 import { MediaViewerHost } from "./MediaViewerHost";
+import { resolveStatus } from "./nodeStatus";
 
 const Stage3D = lazy(() => import("./Stage3D"));
 
@@ -1057,12 +1058,17 @@ export default function App() {
           if (job.progress != null) {
             useCanvasStore.getState().updateNodeData(nodeId, { progress: job.progress });
           }
+          // 9 态（nodeStatus.ts）：排队/后处理如实反映到卡片，不只换状态栏文字
+          const nextStatus = resolveStatus(job);
+          if (nextStatus === "queued" || nextStatus === "postprocess") {
+            useCanvasStore.getState().updateNodeData(nodeId, { status: nextStatus });
+          }
         },
       });
       if (!ok && message === "已取消") {
-        // 用户主动中断：回 idle，不亮红、不残留错误
+        // 用户主动中断：落 cancelled（不亮红、不残留错误），但不许折叠成 idle —— 否则看不出取消过
         useCanvasStore.getState().updateNodeData(nodeId, {
-          status: "idle",
+          status: "cancelled",
           progress: 0,
           errorMessage: "",
         });
@@ -1186,7 +1192,7 @@ export default function App() {
       setSelected(n.id);
       useCanvasStore.getState().updateNodeData(n.id, {
         status: "generating",
-        progress: Math.round(((i + 1) / shots.length) * 100),
+        progress: 0, // 批量序号不是进度：真值只来自上游（generationQueue.ts 契约）
       });
       try {
         const res = await generateForNode(n, d, { signal: batchCtrl.signal });
@@ -1198,9 +1204,9 @@ export default function App() {
             errorMessage: "",
           });
         } else if (res.message === "已取消") {
-          // 中断按钮取消了在飞任务：回 idle，不计失败
+          // 中断按钮取消了在飞任务：落 cancelled，不计失败
           useCanvasStore.getState().updateNodeData(n.id, {
-            status: "idle",
+            status: "cancelled",
             progress: 0,
             errorMessage: "",
           });

@@ -34,6 +34,10 @@
 - 模块懒加载：`_on_module_selected` → `_perform_module_load` → `widget_class()` → `set_module_widget` → `_activate_module`；`on_activated()` 是死钩子。`switch_to_module()` 对 `nav_hidden` 静默无效 ⇒ 走 `_perform_module_load`。
 
 ### 画布 / 前后端桥
+- 🔴 **生成任务 `done` 必须过产物真实性校验**（2026-12-13）：上游 `ok=True` 只是「模型说成功」。`canvas_gen_jobs.assess_artifact()` 在置 done 前校验本地路径存在且非空，媒体类无产物判 failed；`canvas_server._fn_with_ledger` 记账同口径。新增生成链路时**别绕过它**，否则又会出现「显示成功但没有文件」。只校验存在与非空，不校验内容质量（黑帧仍会通过）。
+- 🔴 **PyAV 取帧两个坑（2026-12-13 实测）**：① 新版 PyAV 已移除 `VideoFrame.index` ⇒ 用 `getattr(frame,"index",None)`，缺失时按 `pts×average_rate` 换算，否则整条取帧链路恒抛异常且只留 warning（静默失败）；② `container.seek()` 默认落**关键帧**，seek 后直接取首帧会让同一 GOP 内所有时间点画面完全相同 ⇒ 必须解码前进到 `pts>=目标 pts`。一致性基准用 `_verify/check_preview_export_parity.py`（含错位自检，防阈值过宽）。
+- 🔴 **Agent 检查点「存不上/读不出」必须可查询**（2026-12-13）：`agent_session.save_checkpoint` 失败原先只有一条 warning，调用方查不到 ⇒ 新增 `save_health()`（ok/连续失败次数/最后错误）。`load_checkpoint` 返回结构新增 `reason`（missing/corrupted）+ `message`（含可执行处理路径），`missing` 不算故障、不告警。新增持久化落点时照此给「失败可观测 + 损坏可指引」，别只 `logger.warning` 就算完。
+- 🔴 **搬方法位置必须同步 `_verify` 的源码解析守卫**（2026-12-13）：`check_ingest_gate.py` / `check_timeline_revision.py` 是按文本在 `editor_module.py` 里 `find("def agent_replace_timeline_clips")` 再切片的，方法迁到 mixin 后守卫会假失败。正确做法是加 `WRITE_REL` 指向新落点、**断言口径一条不放宽**；禁止改成「找不到就跳过」。宿主受体积基线约束时，标准解法 = 删方法 + 一行 import + 基类追加 mixin（本次 9717→9668）。
 - 🔴 **画布静态服务有 SPA 兜底**：缺文件改写 `/index.html` ⇒ 200 + HTML，前端 ESM import 报 `Unexpected token '<'`。排查看 body 不看状态码。
 - 🔴 **Qt ↔ 画布唤起用「探测全局函数」不用 `dispatchEvent`**（后者页面未加载也返成功）：画布挂 `window.__sgTeamOpen`，PyQt 侧 `runJavaScript` 拿 'ok'/'pending' 轮询。
 - 🔴 **浮动面板一律 `createPortal(..., document.body)`**：`backdrop-filter`（及 filter/transform）祖先会成为 `position:fixed` 后代的包含块（团队面板挂 `.ic-nav` 后 420px 只剩 46px 窄缝）。
@@ -112,3 +116,24 @@
 - `git filter-repo` 跑完会**移除 origin 远端配置**：之后要 `git remote add origin …` 再 `fetch`，用 `--force-with-lease=main:<远端当前提交>` 推送；`core.sshCommand`（443）是本地配置，会保留。
 - 🔴 **3D 动作轨迹（`riggedHumanoid.ts` 的 `MOTION_*`）写关键帧时头必须反向抵消躯干**：头是 spine 子节点，世界俯仰 ≈ `abdomenX+spineX+headX`、侧倾 ≈ `abdomenZ+spineZ+headZ`；顺着写就是「脖子带头乱晃」。该文件在冻结区 `stage3d-core` 且受体积守卫（只改数值、不加行）。回归测试 `riggedHumanoidMotion.test.ts`。🔴 **改 3D 动作必须在真模型上量**（加载 bodykun.glb + `applyPoseToGLBResolved` 等价变换，量头部朝向 / 手的位置）：2026-12-03 一修只验关节数值，用户看了说「还是不对」；且「头强行掰平」「靠上臂内旋摆手」两种修法观感都不自然。校准：右臂 `rShoulderZ` ≈ -110° + 肘 80° 时手在头部高度。
 - **只改前端时给已安装软件打补丁，不用重新出包**：安装版从 `C:\Program Files\拾光剪影\_internal\vendor\shiguang-canvas\dist` 直接读画布界面。做法：确认软件没在运行 → 把该文件夹原地改名备份（不删）→ 拷入新的 `vendor\shiguang-canvas\dist` → 用 `canvas_runtime.dist_integrity_problem(路径)` 校验返回 `None`。程序本体（Python）改了才必须重新出包。2026-12-03 实操通过，旧文件留在 `dist.bak_20261203`。
+
+## 八、2026-12-13 补齐清单审计的持久结论
+- 🔴 **后端普遍超前前端 1~2 个版本**：`/host/canvas-cache`（`canvas_node_cache.py` 指纹已沿上游传播）、
+  `/host/asset-node`（`gen_task_registry` 血缘完整）、`AssetMaster`（`asset_master.py` 四类母版）、
+  `module_scheduler`（P0–P4 优先级 DAG）、`audio_processor` ducking —— 全部「后端有、前端零调用」。
+  ⇒ 评估工作量时先查有没有已实现的后端能力，别急着重写。
+- 🔴 **冻结区 + 规模顶格决定落点**：`CanvasShell.tsx` 3281/3281、`store.ts` 2544/2544（一行都不能加）、
+  `App.tsx` 1972/2000、`editor_module.py` 8759（禁加行）⇒ 新逻辑必须新建文件，
+  需要改冻结文件时必须先拿到「解冻 <zone-id>」授权。
+- 🔴 **别把 `module_scheduler.py` 接进生成链**：它是模块级 DAG，与「一次生成任务」不同层，
+  接错会产生两套优先级。生成侧要加优先级就改 `canvas_gen_jobs.py`。
+- 17 项补齐清单与排期见 `docs/现行技术文档.md` §40.44（2026-12-13）。
+
+## 九、状态机与解冻（2026-12-13）
+- 9 态状态机真源在 `canvas-core/src/nodeStatus.ts`（纯函数，19 单测）；`NodeStatus` 类型 = `NodeRunStatus | "generating"`
+  （generating 是历史值，读取用 `fromLegacyStatus` 归一）。新增状态时 `nodes.tsx` 的 `STATUS_LABELS` 是穷举 Record，
+  **漏一个 tsc 直接报错** —— 这是故意的护栏。
+- 🔴 **`frozen_zone_guard.py --update` 是全量重写**：重锁那一刻所有冻结文件的当前状态都会入库，
+  包含其他会话未提交的改动（本次就锁进了 `novice/*` 三文件）。若撞上并行会话，必须在 commit message 与
+  技术文档里写明是哪几个文件、当时谁在改。
+- 取消生成必须落 `cancelled`，不得折叠成 `idle`（可追溯底线）。

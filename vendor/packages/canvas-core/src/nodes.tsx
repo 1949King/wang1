@@ -70,11 +70,21 @@ const CAMERA_LABELS: Record<string, string> = {
   "iphone": "iPhone",
 };
 
+/**
+ * 状态徽标文案（2026-12-13 解冻 canvas-magnetic-intent：随 NodeStatus 扩到 9 态）。
+ * Record<NodeStatus, …> 是穷举类型 ⇒ 新增状态时这里必须补齐，否则 tsc 直接报错。
+ */
 const STATUS_LABELS: Record<NodeStatus, { dot: string; text: string; title: string }> = {
   idle: { dot: "○", text: "待执行", title: "尚未加入生成队列" },
+  awaiting_confirm: { dot: "◎", text: "待确认", title: "已出执行计划，等待你确认" },
+  queued: { dot: "◌", text: "排队中", title: "已提交，等待空闲并发位" },
+  running: { dot: "◉", text: "生成中", title: "正在生成，点击节点查看进度" },
   generating: { dot: "◉", text: "生成中", title: "正在生成，点击节点查看进度" },
+  postprocess: { dot: "❖", text: "后处理", title: "超分 / 补帧 / 落盘校验中" },
   success: { dot: "✓", text: "成功", title: "生成成功" },
   failed: { dot: "✕", text: "失败", title: "生成失败，点击节点查看错误信息" },
+  cancelled: { dot: "⊘", text: "已取消", title: "已中止，可重新生成" },
+  pending_review: { dot: "☑", text: "待审阅", title: "产物需你确认后才能进下游" },
 };
 
 /** 状态小圆点 — 渲染在节点标题右侧 */
@@ -85,15 +95,16 @@ function NodeStatusBadge({ status, progress, errorMessage }: {
 }) {
   if (!status || status === "idle") return null;
   const meta = STATUS_LABELS[status];
+  const isRunning = status === "generating" || status === "running";
   const titleTooltip = status === "failed" && errorMessage
     ? `${meta.title}：${errorMessage}`
-    : status === "generating" && progress != null
+    : isRunning && progress != null
       ? `${meta.title} · ${Math.round(progress)}%`
       : meta.title;
   return (
     <span className={`sg-status-badge sg-status-${status}`} title={titleTooltip}>
       {meta.dot}
-      {status === "generating" && progress != null
+      {isRunning && progress != null
         ? <span className="sg-status-progress">{Math.round(progress)}</span>
         : null}
     </span>
