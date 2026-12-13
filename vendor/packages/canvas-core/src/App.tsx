@@ -61,6 +61,7 @@ import { ComplianceGate } from "./ComplianceGate";
 import { acceptCompliance, acceptComplianceRemote, decideCompliance, fetchRemoteAcceptance, needsCompliance } from "./complianceStore";
 import { COMPLIANCE_VERSION } from "./complianceDoc";
 import { MediaViewerHost } from "./MediaViewerHost";
+import { TaskCenterPanel } from "./TaskCenterPanel";
 import { resolveStatus } from "./nodeStatus";
 
 const Stage3D = lazy(() => import("./Stage3D"));
@@ -1636,6 +1637,7 @@ export default function App() {
   return (
     <NodeActionsContext.Provider value={nodeActionsValue}>
     <MediaViewerHost />
+    <TaskCenterPanel />
     {complianceOpen ? (
       <ComplianceGate
         mode="gate"

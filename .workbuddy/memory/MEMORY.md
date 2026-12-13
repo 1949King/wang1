@@ -168,3 +168,9 @@
 - 优先级由调用方给（`submit(priority=)` / HTTP body `priority`），内核**不猜**意图；脏值夹取到 [-1000,1000]。
 - 🔴 **按 kind 的并发配额本轮刻意没做**：当前是「每个 worker 自己从队列取」，
   在 worker 内部等配额会把线程占死、反而降吞吐；要做必须先拆「调度器 + 执行池」。
+
+## 十四、任务中心（2026-12-13）
+- 画布侧任务中心 = `taskCenter.ts`（纯函数）+ `TaskCenterPanel.tsx`（浮动面板）+ `taskCenter.css`；
+  挂载点在 App.tsx 兄弟位置（CanvasShell 冻结，不能往里塞）。
+- `listGenerationJobs()` 一直存在但零消费 —— 判断「某能力有没有 UI」不能只 grep 后端，要 grep 前端调用点。
+- 面板三条不编造：进度只认上游真值、耗时 0 显示空、**队列读不到要明说失败**（不能显示空列表假装没任务）。
