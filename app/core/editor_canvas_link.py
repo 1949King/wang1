@@ -15,7 +15,9 @@ except ImportError:  # pragma: no cover
 
 # "generation" 为嵌套 dict（生成参数血缘块）：载荷携带且非空 ⇒ 整块替换；
 # 缺省 / 空块 ⇒ 不覆盖已有（与字符串键同一条 `if val` 纪律，语义见 schema.py）。
-LINK_KEYS = ("canvas_node_id", "canvas_kind", "canvas_title", "generation")
+# "shot_number"（2026-12-13）：分镜镜号（正整数）。与 glue.schema.LINK_KEYS 必须同值，
+# 由 _verify/check_glue_contract.py 与 check_clip_lineage.py 双向核对。
+LINK_KEYS = ("canvas_node_id", "canvas_kind", "canvas_title", "shot_number", "generation")
 
 
 def extra_from_material_payload(data: Any) -> Dict[str, Any]:
@@ -36,6 +38,15 @@ def extra_from_material_payload(data: Any) -> Dict[str, Any]:
     title = data.get("title")
     if title:
         extra["canvas_title"] = str(title)
+    # 镜号（2026-12-13）：只认正整数；缺失/不可转换即不带 —— 绝不落 0 冒充「第 0 镜」
+    shot = data.get("shot_number", data.get("shot"))
+    if shot is not None and shot != "":
+        try:
+            n = int(shot)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            extra["shot_number"] = n
     gen = normalize_generation(data.get("generation"))
     if gen:
         extra["generation"] = gen

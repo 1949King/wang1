@@ -137,3 +137,12 @@
   包含其他会话未提交的改动（本次就锁进了 `novice/*` 三文件）。若撞上并行会话，必须在 commit message 与
   技术文档里写明是哪几个文件、当时谁在改。
 - 取消生成必须落 `cancelled`，不得折叠成 `idle`（可追溯底线）。
+
+## 十、跨线契约变更纪律（2026-12-13）
+- 改 `LINK_KEYS` = 改**跨线字段集合** ⇒ `GLUE_SCHEMA_VERSION` 必须 +1，并在 `docs/现行技术文档.md`
+  写一行 `GLUE_SCHEMA_VERSION = N`（守卫会用正则核对登记值）。
+- 两个守卫 `_verify/check_glue_contract.py` / `check_clip_lineage.py` 都是**从常量推导**同值与版本，
+  正常情况下**不需要改守卫**；若守卫要手改，说明出现了第二份真源。
+- 契约版本不符时 `validate_canvas_payload` 只给 **WARN**（不是 ERROR）⇒ 老载荷不会被拒，
+  但也意味着**没人会被自动提醒**，升版本必须在文档里写清兼容策略。
+- 数值型身份字段（如 `shot_number`）落 clip 必须是 int；脏值一律丢弃，**绝不落 0 冒充「第 0 镜」**。

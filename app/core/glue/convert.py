@@ -209,7 +209,18 @@ def glue_to_clip_patch(glue: Mapping[str, Any]) -> Dict[str, Any]:
         val = glue.get(key)
         if not val:
             continue
-        patch[key] = dict(val) if key == "generation" else str(val)
+        if key == "generation":
+            patch[key] = dict(val)
+        elif key == "shot_number":
+            # 镜号必须是正整数：不可转换即丢弃（绝不落 0 冒充「第 0 镜」）
+            try:
+                n = int(val)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                patch[key] = n
+        else:
+            patch[key] = str(val)
     return patch
 
 

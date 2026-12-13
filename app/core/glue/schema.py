@@ -18,7 +18,9 @@ from typing import Any, Dict, Mapping, Optional
 # 每次「跨线字段集合」发生增删（不是每次改代码）就 +1。
 # 守卫 _verify/check_glue_contract.py 会核对本常量与文档登记值一致。
 # 2026-10-17：LINK_KEYS 增「generation」生成参数血缘块 ⇒ 1 → 2。
-GLUE_SCHEMA_VERSION = 2
+# 2026-12-13：LINK_KEYS 增「shot_number」镜头号（分镜↔剪辑段对账的身份线）⇒ 2 → 3。
+#             旧 v2 载荷读取时 shot_number 缺省即不带（不猜 0），validate 只给 WARN 不拦。
+GLUE_SCHEMA_VERSION = 3
 
 # ---------------------------------------------------------------------------
 # 2. 跨线字段集合（单一来源）
@@ -27,7 +29,9 @@ GLUE_SCHEMA_VERSION = 2
 #    （此前散落在 editor_canvas_link.LINK_KEYS 与 canvas_server.py 各处的字面量）
 #    "generation" 为嵌套 dict（生成参数血缘块），语义与字符串键不同：
 #    载荷携带且非空 ⇒ 整块替换；缺省 / 空块 ⇒ 不覆盖已有（见 normalize_generation）。
-LINK_KEYS = ("canvas_node_id", "canvas_kind", "canvas_title", "generation")
+#    "shot_number"（2026-12-13）：分镜镜号，整型；只由画布 shot 节点携带。
+#    剪辑侧据此做「一镜多段」「按镜重排/重拍」对账 —— 见 docs/现行技术文档.md §40.44 X1。
+LINK_KEYS = ("canvas_node_id", "canvas_kind", "canvas_title", "shot_number", "generation")
 
 # ①-b 生成参数血缘块的白名单键（画布节点 data → clip["generation"]）。
 #     缺键不写、非白名单键丢弃、非标量值丢弃 —— 绝不猜默认值。
@@ -78,6 +82,7 @@ EDITOR_TO_CANVAS_KEYS = (
 CANVAS_TO_EDITOR_KEYS = (
     "canvas_node_id",
     "canvas_kind",
+    "shot_number",
     "title",
     "path",
     "type",

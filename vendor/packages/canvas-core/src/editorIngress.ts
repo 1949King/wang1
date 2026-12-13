@@ -101,13 +101,30 @@ export function generationFromNode(d: NodeData): Record<string, string | number>
   return Object.keys(g).length ? g : undefined;
 }
 
-/** 入轨链路身份的唯一构造点：node_id/kind + 可选 generation 血缘块。 */
+/**
+ * 入轨链路身份的唯一构造点：node_id / kind / 可选 shot_number / 可选 generation 血缘块。
+ *
+ * shot_number（2026-12-13）：把分镜镜号带进剪辑段，剪辑侧才能做「一镜多段」对账与按镜重排。
+ * 只有 shot 节点带；非正数一律不带（绝不落 0 冒充「第 0 镜」）。
+ */
 export function nodeLink(
   id: string,
   d: NodeData,
-): { node_id: string; kind: string; generation?: Record<string, string | number> } {
+): {
+  node_id: string;
+  kind: string;
+  shot_number?: number;
+  generation?: Record<string, string | number>;
+} {
+  const link: { node_id: string; kind: string; shot_number?: number; generation?: Record<string, string | number> } = {
+    node_id: id,
+    kind: d.kind,
+  };
+  const shotNo = d.kind === "shot" ? Number((d as { shotNumber?: number }).shotNumber) : NaN;
+  if (Number.isFinite(shotNo) && shotNo > 0) link.shot_number = Math.trunc(shotNo);
   const generation = generationFromNode(d);
-  return generation ? { node_id: id, kind: d.kind, generation } : { node_id: id, kind: d.kind };
+  if (generation) link.generation = generation;
+  return link;
 }
 
 /**
