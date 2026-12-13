@@ -146,3 +146,10 @@
 - 契约版本不符时 `validate_canvas_payload` 只给 **WARN**（不是 ERROR）⇒ 老载荷不会被拒，
   但也意味着**没人会被自动提醒**，升版本必须在文档里写清兼容策略。
 - 数值型身份字段（如 `shot_number`）落 clip 必须是 int；脏值一律丢弃，**绝不落 0 冒充「第 0 镜」**。
+
+## 十一、轨道状态（2026-12-13）
+- 轨道状态的**唯一逻辑入口**是 `app/modules/lego/timeline_track_state.py`；`timeline_widget._tracks` 只是内存容器。
+- 拦截片段编辑要落在 **editor_module 的 4 个修改入口**（trim 提交 / 按 ID 删 / 切分 / 多选删除），
+  **不要**指望 `track["locked"]` 自己生效 —— 它历史上只被轨道拖拽排序消费。
+- 轨道状态进工程用白名单 `TRACK_PERSIST_KEYS`，读回**只改字段、不新建/不删除轨道**，坏项逐项跳过。
+- 静音/独奏的「不该出声」判定用 `muted_track_indices()`；导出侧还没接线（导出收集器目前只看轨道类型）。

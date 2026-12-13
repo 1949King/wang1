@@ -4652,6 +4652,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             "subtitle_styles": styles,
             "stickers": list(getattr(self, "_active_stickers", None) or []),
             "master_volume": float(getattr(self, "_master_volume", 1.0) or 1.0),
+            # 轨道状态（锁定/隐藏/静音/独奏/音量/名称）：此前纯内存，重开全丢（2026-12-13）
+            "tracks": self._serialize_track_states(),
             "sequence": seq.to_dict(),
             "export_time": datetime.now().isoformat()
         }
@@ -4748,6 +4750,9 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         """片段拖拽/裁剪松手：同步内核、撤销栈并标记脏"""
         if not clip_data:
             return
+        if isinstance(clip_data, dict) and not clip_data.get("_batch_move"):
+            if self._blocked_by_lock(clip_data):
+                return
         # 多选批量平移：一条 compound undo
         if isinstance(clip_data, dict) and clip_data.get("_batch_move"):
             items = clip_data.get("items") or []
@@ -4760,6 +4765,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                 if clip is None:
                     clip = next((c for c in self._clips if c.get("id") == cid), None)
                 if clip is None or not before or not after:
+                    continue
+                if self._blocked_by_lock(clip):
                     continue
                 # 刀4：合并到真相源改走 store API（原 for i,c in enumerate 手工 merge 已收敛）
                 patch = {
@@ -4874,6 +4881,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             clips = project_data.get("clips", [])
         self._timeline_zoom = project_data.get("timeline_zoom", 100)
         self._master_volume = float(project_data.get("master_volume", 1.0) or 1.0)
+        self._restore_track_states(project_data.get("tracks"))
         # 工程画幅 SSOT（缺省仍漫剧竖屏；无任何线索时等 clips 加载后推断）
         _sequence_needs_infer = False
         try:
@@ -6046,6 +6054,38 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                     sb.showMessage(msg, 2500)
         except Exception as _e:
             logger.warning("操作异常（已忽略）: %s", _e)
+
+    def _serialize_track_states(self):
+        """轨道状态 → 工程字段（2026-12-13）。无时间线时返回空列表。"""
+        from .timeline_track_state import serialize_tracks
+
+        tw = getattr(self, "_timeline_widget", None)
+        return serialize_tracks(getattr(tw, "_tracks", None) or []) if tw is not None else []
+
+    def _restore_track_states(self, saved) -> int:
+        """工程里的轨道状态盖回内存（2026-12-13）；返回生效条数。"""
+        from .timeline_track_state import apply_tracks
+
+        tw = getattr(self, "_timeline_widget", None)
+        if tw is None:
+            return 0
+        tracks = getattr(tw, "_tracks", None) or []
+        n = apply_tracks(tracks, saved)
+        return n
+
+    def _blocked_by_lock(self, clip) -> bool:
+        """轨道锁定 ⇒ 拒绝片段编辑并提示（2026-12-13）。返回 True = 已拦截。
+
+        此前 `track['locked']` 全仓唯一消费点是轨道拖拽排序 ⇒ 片段照样能拖/裁/切/删。
+        """
+        from .timeline_track_state import clip_locked, track_name
+
+        tw = getattr(self, "_timeline_widget", None)
+        tracks = list(getattr(tw, "_tracks", None) or []) if tw is not None else []
+        if not tracks or not clip or not clip_locked(tracks, clip):
+            return False
+        self._notify_edit(f"轨道「{track_name(tracks, clip)}」已锁定，先解锁再编辑")
+        return True
 
     def _play_pause(self):
         """播放/暂停：时间线驱动（跨片段切源），接近剪映预览行为"""
@@ -7515,6 +7555,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         deleted_clip = next((c for c in self._clips if c.get("id") == clip_id), None)
         if deleted_clip is None:
             return False
+        if self._blocked_by_lock(deleted_clip):
+            return False
 
         # 先收集联动音频（同 path + 同 start），再删主片，避免迭代中途改列表
         linked_ids = []
@@ -8815,6 +8857,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
 
     def _split_clip_at_time(self, clip: Dict[str, Any], split_time: float) -> Dict[str, Any]:
         """在指定时间切分片段（含联动音画），并同步到时间线 UI。"""
+        if self._blocked_by_lock(clip):
+            return {}
         return self._cut_at_timeline_time(float(split_time), seed_clips=[clip])
 
     # ── P1-C: Agent 反馈标记 emit ──
@@ -9586,8 +9630,10 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             if self._current_clip and self._current_clip.get("id"):
                 ids = [self._current_clip.get("id")]
         ids = [i for i in ids if i]
+        # 锁定轨上的片段不参与删除（2026-12-13）
+        ids = [i for i in ids if not self._blocked_by_lock(next((c for c in self._clips if c.get("id") == i), None))]
         if not ids:
-            QMessageBox.warning(self, "删除", "请先选择一个片段")
+            QMessageBox.warning(self, "删除", "所选片段都在锁定轨道上，先解锁再删除")
             return
         # 多选：收集删除 payload 后一条 batch_delete（避免多次 undo）
         use_ripple = bool(getattr(self, "_ripple_delete_enabled", True))
