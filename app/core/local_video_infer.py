@@ -1118,7 +1118,28 @@ _INFER_FUNC_MAP = {
 }
 
 
-def generate_video_local(
+def generate_video_local(**kwargs: Any) -> Dict[str, Any]:
+    """本地视频推理**唯一对外入口**：默认直通，SG_GPU_EXCLUSIVE=1 时走 GPU 独占闸。
+
+    为什么单独一层（2026-12-13，§40.44 X4）：本地视频推理没有推理锁，
+    两个前端请求同时进来会并行占两张显存，谁先 OOM 谁随机失败。
+    独占默认关闭（未真机验证前不敢默认串行化），开启后**拿不到锁就诚实失败**，不静默排队。
+    """
+    from app.core import gpu_gate
+
+    # 等锁上限可由调用方透传（路由层可给更短的超时，避免请求挂 5 分钟）
+    timeout = kwargs.pop("_gpu_timeout", None)
+    if not gpu_gate.enabled():
+        return _generate_video_local_impl(**kwargs)
+    owner = "video:" + str(kwargs.get("model") or "local")
+    try:
+        with gpu_gate.exclusive(owner=owner, timeout=timeout):
+            return _generate_video_local_impl(**kwargs)
+    except gpu_gate.GpuBusyError as e:
+        return {"ok": False, "message": str(e)}
+
+
+def _generate_video_local_impl(
     *,
     prompt: str,
     model: str = "",

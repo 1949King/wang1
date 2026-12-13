@@ -153,3 +153,10 @@
   **不要**指望 `track["locked"]` 自己生效 —— 它历史上只被轨道拖拽排序消费。
 - 轨道状态进工程用白名单 `TRACK_PERSIST_KEYS`，读回**只改字段、不新建/不删除轨道**，坏项逐项跳过。
 - 静音/独奏的「不该出声」判定用 `muted_track_indices()`；导出侧还没接线（导出收集器目前只看轨道类型）。
+
+## 十二、GPU 独占（2026-12-13）
+- `app/core/gpu_gate.py` 是进程级单飞闸，**默认关闭**（`SG_GPU_EXCLUSIVE=1` 才生效）；关闭时全 no-op。
+- 独占开启后拿不到锁**必须诚实失败**（返回 ok=False + 原因），绝不静默等 5 分钟。
+- `local_video_infer.generate_video_local` 只是**壳**，真实现叫 `_generate_video_local_impl`；
+  改生成逻辑改 impl，别在壳里加业务。
+- 未做真机 A/B 前**不要**把 `SG_GPU_EXCLUSIVE` 设成默认 1 —— 串行化可能把并行的图片生成一起堵住。
