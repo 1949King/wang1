@@ -160,3 +160,11 @@
 - `local_video_infer.generate_video_local` 只是**壳**，真实现叫 `_generate_video_local_impl`；
   改生成逻辑改 impl，别在壳里加业务。
 - 未做真机 A/B 前**不要**把 `SG_GPU_EXCLUSIVE` 设成默认 1 —— 串行化可能把并行的图片生成一起堵住。
+
+## 十三、生成队列（2026-12-13）
+- `canvas_gen_jobs._QUEUE` 是 **PriorityQueue**，元素固定为 `(-priority, seq, job_id)`；
+  停机哨兵是 `(-10**9, -1, "")` —— **不要**再往队列里塞 `None`（堆比较会直接抛 TypeError）。
+- 同优先级靠 `itertools.count()` 的 seq 保证 FIFO；改排序逻辑时别引入新的比较键，否则稳定性没了。
+- 优先级由调用方给（`submit(priority=)` / HTTP body `priority`），内核**不猜**意图；脏值夹取到 [-1000,1000]。
+- 🔴 **按 kind 的并发配额本轮刻意没做**：当前是「每个 worker 自己从队列取」，
+  在 worker 内部等配额会把线程占死、反而降吞吐；要做必须先拆「调度器 + 执行池」。

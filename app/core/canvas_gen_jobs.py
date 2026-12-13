@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import itertools
 import queue
 import threading
 import time
@@ -247,6 +248,19 @@ def _prune_locked() -> None:
         _TASKS.pop(jid, None)
 
 
+def _clamp_priority(value: Any) -> int:
+    """优先级夹取到 [-1000, 1000]；脏值当 0（不猜意图）。"""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(_PRIO_MIN, min(_PRIO_MAX, n))
+
+
+def _enqueue(job_id: str, priority: int = 0) -> None:
+    _QUEUE.put((-_clamp_priority(priority), next(_SEQ), job_id))
+
+
 def submit(
     kind: str,
     fn: Callable[[StageReporter], Dict[str, Any]],
@@ -255,6 +269,7 @@ def submit(
     meta: Optional[Dict[str, Any]] = None,
     max_attempts: int = 1,
     retry_backoff: float = 1.5,
+    priority: int = 0,
 ) -> Dict[str, Any]:
     """提交一个生成任务，**立即返回**任务快照（含 job_id）。
 
@@ -281,6 +296,8 @@ def submit(
         "finished_at": 0.0,
         "updated_at": now,
         "result": None,
+        # 优先级：数值越大越先跑；同优先级按提交顺序（FIFO）
+        "priority": _clamp_priority(priority),
         "meta": dict(meta or {}),
         "_touched": False,
     }
@@ -296,8 +313,8 @@ def submit(
         _STATS["submitted"] += 1
         _prune_locked()
     _ensure_workers()
-    _QUEUE.put(job_id)
-    logger.info("[gen-jobs] 提交 %s kind=%s label=%s", job_id, kind, label)
+    _enqueue(job_id, job.get("priority", 0))
+    logger.info("[gen-jobs] 提交 %s kind=%s priority=%s label=%s", job_id, kind, job.get("priority", 0), label)
     return _public(job)
 
 
@@ -343,6 +360,15 @@ def queue_stats() -> Dict[str, Any]:
         running = sum(1 for j in _JOBS.values() if j.get("status") in (ST_RUNNING, ST_CANCELLING))
         queued = sum(1 for j in _JOBS.values() if j.get("status") == ST_QUEUED)
         retained = len(_JOBS)
+    # 按类型分布（2026-12-13）：任务中心要能回答「视频在等几个、图片在跑几个」
+    kinds: Dict[str, Dict[str, int]] = {}
+    for j in _JOBS.values():
+        k = str(j.get("kind") or "")
+        slot = kinds.setdefault(k, {"queued": 0, "running": 0})
+        if j.get("status") == ST_QUEUED:
+            slot["queued"] += 1
+        elif j.get("status") in (ST_RUNNING, ST_CANCELLING):
+            slot["running"] += 1
     return {
         **dict(_STATS),
         "running": running,
@@ -350,6 +376,7 @@ def queue_stats() -> Dict[str, Any]:
         "retained": retained,
         "concurrency": _concurrency(),
         "workers": len(_WORKERS),
+        "kinds": kinds,
     }
 
 
@@ -366,8 +393,11 @@ def _ensure_workers() -> None:
 
 def _worker_loop() -> None:
     while True:
-        job_id = _QUEUE.get()
-        if job_id is None:  # 停机哨兵
+        item = _QUEUE.get()
+        # 兼容两种元素：(-prio, seq, job_id) 与新式哨兵
+        job_id = item[2] if isinstance(item, tuple) and len(item) == 3 else item
+        if not job_id:  # 停机哨兵
+            _QUEUE.task_done()
             return
         try:
             _run_job(job_id)
@@ -491,4 +521,4 @@ def _shutdown_for_tests() -> None:
         n = len(_WORKERS)
         _WORKERS = []
     for _ in range(n):
-        _QUEUE.put(None)
+        _QUEUE.put(_STOP)

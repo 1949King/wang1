@@ -1300,6 +1300,8 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
         label = str(body.get("label") or "").strip()
         if not label:
             label = (str(kwargs.get("prompt") or "") or "生成任务")[:24]
+        # 队列优先级（2026-12-13）：数值越大越先跑；脏值由 submit 内部夹取，坏参数不会打断提交
+        priority = body.get("priority", 0)
         # ── 生成任务账本（§6.9-P1 正式化，2026-10-18）──────────────────
         # 幂等查重：同「介质+prompt+model+尺寸+种子+时长+渠道」已有活跃任务
         # ⇒ 直接回既有 job，防重复计费；前端刻意重抽传 body.force=true 绕过。
@@ -1352,6 +1354,7 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
                 "task_id": _task_id,
             },
             max_attempts=max_attempts,
+            priority=priority,
         )
         _store.set_job_id(_task_id, str(job.get("job_id") or ""))
         self._json(200, {"ok": True, "job": job, "task_id": _task_id})
