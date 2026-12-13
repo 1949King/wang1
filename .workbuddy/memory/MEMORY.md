@@ -174,3 +174,17 @@
   挂载点在 App.tsx 兄弟位置（CanvasShell 冻结，不能往里塞）。
 - `listGenerationJobs()` 一直存在但零消费 —— 判断「某能力有没有 UI」不能只 grep 后端，要 grep 前端调用点。
 - 面板三条不编造：进度只认上游真值、耗时 0 显示空、**队列读不到要明说失败**（不能显示空列表假装没任务）。
+
+## 十五、部分暂存（hunk 级提交）的硬规矩（2026-12-13 血泪）
+- 🔴 **`git apply --cached` 返回 0 不等于 hunk 真的进去了**：同文件被多人修改时会出现**静默丢弃**。
+  本次实测：`canvas_gen_jobs.py` 的 `_QUEUE` 定义块没进 index，但 `_SEQ`/`_STOP` 的**使用处**进去了，
+  ⇒ 提交出去的模块一 `submit()` 就 `NameError`，而 `--stat` 显示"40 insertions"看不出问题。
+- 🔴 **hunk 级部分暂存后，必须对「index 版本」做运行期自检**：
+  `git show :path > tmp` → importlib 加载 → 跑最小真实路径（不是只看语法）。
+  Python 的 `ast.parse` 只能证明语法对，**证明不了名字齐全**。
+- 🔴 提交门禁（19 道）**不做 import 级自检**，所以「门禁全绿」不代表模块能跑。
+  改动核心模块（队列/调度/任务表）后，必须自己跑一次最小运行路径。
+- 文件正被别的会话修改时的优先顺序：① 等对方提交；② 只改自己能独占的文件；
+  ③ 部分暂存（最后手段，且必须带运行期自检；`-U0` 补丁容易错位，优先 `-U3`）。
+- 修复手法（不改工作区）：`git show HEAD:path` → 改文本 → `git hash-object -w --stdin` →
+  `git update-index --cacheinfo 100644,<sha>,<path>`。

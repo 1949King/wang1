@@ -212,7 +212,14 @@ class StageReporter:
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _JOBS_LOCK = threading.RLock()
 _TASKS: Dict[str, Dict[str, Any]] = {}   # job_id -> {fn, token, report}
-_QUEUE: "queue.Queue[Optional[str]]" = queue.Queue()
+# 优先级队列（2026-12-13，X4）：元素是 (-priority, seq, job_id)。
+# 用 seq 递增做稳定排序 ⇒ 同优先级仍是 FIFO，不会因为堆序让早提交的任务反而晚跑。
+_QUEUE: "queue.PriorityQueue[Any]" = queue.PriorityQueue()
+_SEQ = itertools.count()
+# 停机哨兵（优先级取最小 ⇒ 停机时先于排队任务被取出）
+_STOP: "tuple[int, int, str]" = (-10**9, -1, "")
+# 优先级取值范围（防手滑传 1e9 把队列搞乱）
+_PRIO_MIN, _PRIO_MAX = -1000, 1000
 _WORKERS: List[threading.Thread] = []
 _WORKERS_LOCK = threading.RLock()
 _STATS = {"submitted": 0, "done": 0, "failed": 0, "cancelled": 0, "interrupted": 0}
