@@ -84,7 +84,7 @@ import { CameraRecorder } from "./cameraRecorder";
 import { disposeObject3D, isWorldVisible, readRenderTargetToDataURL } from "./stage3dGlUtils";
 import { Stage3dCastPanel, useStage3dCast } from "./stage3dCast";
 import { useStage3dLighting } from "./stage3dLighting";
-import { Stage3dModelLibraryPanel, buildModelActor, useStage3dModelLibrary } from "./stage3dModelLibrary";
+import { Stage3dModelLibraryPanel, buildModelActor, useStage3dModelLibrary, MODEL_BY_ID, PARAMETRIC_RECT_IDS } from "./stage3dModelLibrary";
 import { makeProp } from "./stage3dPropFactory";
 import { Stage3dSceneIOSection, useStage3dSceneIO } from "./stage3dSceneIO";
 import CommandPalette, { isTypingTarget, type CommandItem } from "./CommandPalette";
@@ -102,6 +102,8 @@ export type StageActor = {
   assetId?: string;
   /** 基础矩形族参数化宽×高×深（米），仅 kind === "model" 生效 */
   dims?: [number, number, number];
+  /** 资产版本（SceneSpec 往返元数据；缺省按目录当前版本） */
+  assetVersion?: string;
   /** 体素骨骼关节角（度） */
   pose?: JointPose;
   /** 体型预设（仅 kind==="actor" 时生效） */
@@ -2134,6 +2136,21 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
     onStatus(`已加入「${actor.name}」· 可移动 / 旋转 / 缩放`);
   };
 
+  const swapLibraryModel = (modelId: string) => {
+    const a = actors.find((x) => x.id === selectedId);
+    const spec = MODEL_BY_ID.get(modelId);
+    if (!a || a.kind !== "model" || !spec) { onStatus("请先在场景里选中一个模型库实例"); return; }
+    pushUndo();
+    setActors((prev) => prev.map((x) => x.id === a.id ? {
+      ...x,
+      modelId: spec.id,
+      assetId: `model:${spec.id}`,
+      color: spec.color,
+      dims: PARAMETRIC_RECT_IDS.has(spec.id) ? a.dims : undefined,
+    } : x));
+    onStatus(`已换资产为「${spec.name}」· 保留位置 / 旋转 / 缩放`);
+  };
+
   const duplicateSelectedActor = () => {
     const a = actors.find((x) => x.id === selectedId);
     if (!a) {
@@ -3809,7 +3826,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         <div className="stage3d-title">3D 导演台</div>
         {railTab === "model" ? (
           <>
-            <Stage3dModelLibraryPanel onAdd={addLibraryModel} />
+            <Stage3dModelLibraryPanel onAdd={addLibraryModel} selectedModel={selected?.kind === "model" ? selected : null} onSwap={swapLibraryModel} />
             <Stage3dSceneIOSection />
           </>
         ) : null}

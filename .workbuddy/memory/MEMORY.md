@@ -209,3 +209,10 @@
 - 现有 `codeVideoNode.tsx`（非冻结）已扩展示场景模式：按钮「🧭 应用到 3D 场景」调 `requestStage3dSceneApply({scene: parsed.spec, source:"code2video"})`；按钮「↙ 读取 3D 场景」调 `requestStage3dSceneExport` 写回节点 textarea。不新增 node kind，避免动冻结的 store.ts/nodes.tsx/node-factory/CanvasShell/NodePalette/registerBuiltinNodes。
 - T1.2 任意 Three.js/JS 沙箱仍**未做**，需先定威胁模型并复用 code_video 的 security/render_worker 隔离；不要把当前 JSON 适配器说成安全 JS 沙箱。
 - 验证：新增 `sceneCodeAdapter.test.ts` 7 passed；全量 vitest 970 passed / 85 files；tsc 37=基线；pnpm build 通过；质量棘轮与 size/frozen 守卫均过。
+
+## 十九、资产元数据 + 角色稳定 assetId + 换资产（T1.5，2026-12-18）
+- 角色投递 `stage3dCast.castActorFromCharacter` 现在写 `assetId="character:<id>"`（无 id 才退回 `humanoid:<variant>:<hairStyle>`）；`sceneSpec.assetIdForActor` 优先保留 actor.assetId；`parseAssetId("character:...")` 返回 `{kind:"actor",characterId}`；同一 variant/hairStyle 的不同角色靠 character id 区分，patch 才能只命中目标。
+- `stage3dModelLibrary.getModelAssetManifest(modelId)`：`assetId=model:<id>`、version 默认 1.0.0、slots 默认 ["color"]、anchor ground、license builtin-procedural、parametric（基础矩形）。`MODEL_ASSET_VERSION` 真源在此；SceneSpec 模型实体带 `assetVersion`，默认 1.0.0，非法格式 warning 回退默认。
+- `normalizeSceneSpec(...,{knownCharacterIds})`：传入已知角色表时未知 character 报 `UNKNOWN_CHARACTER`；`stage3dSceneIO` 自动取 store.characters（空表=只做结构校验，离线可用）。
+- 换资产：`Stage3D.swapLibraryModel` 保留位置/旋转/缩放（基础矩形之间保留 dims；非基础矩形清 dims），模型库面板由 `selectedModel`/`onSwap` 显示「换资产：当前选中…」模式；`staleProp` 触发重建。仅 kind=model 支持。
+- 本次改到冻结的 Stage3D.tsx / stage3dCast.tsx / stage3dCast.test.ts，按用户 T1.5 要求有限解冻并重锁 121 locks；Stage3D 4619/4653。测试：vitest 974 passed / 85 files；tsc 37=基线；build 成功。

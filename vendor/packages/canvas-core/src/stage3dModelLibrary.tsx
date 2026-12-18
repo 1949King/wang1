@@ -37,7 +37,52 @@ export type StageModelSpec = {
   color: string;
   icon: string;
   keywords: string;
+  /** 资产元数据（T1.5）：缺省走目录默认（version 1.0.0 / slots [color] / anchor ground / license builtin-procedural） */
+  version?: string;
+  slots?: string[];
+  anchor?: "ground" | "center";
+  license?: string;
+  thumbnail?: string;
 };
+
+export const MODEL_ASSET_VERSION = "1.0.0";
+
+export type ModelAssetManifest = {
+  assetId: string;
+  modelId: string;
+  name: string;
+  category: ModelCategoryId;
+  version: string;
+  size: Vec3;
+  slots: string[];
+  anchor: "ground" | "center";
+  license: string;
+  thumbnail?: string;
+  parametric: boolean;
+  color: string;
+  keywords: string;
+};
+
+/** 模型资产清单（稳定 assetId + 版本/槽位/锚点/许可），给 AI/资产包/SceneSpec 共用 */
+export function getModelAssetManifest(modelId: string): ModelAssetManifest | null {
+  const spec = MODEL_BY_ID.get(modelId);
+  if (!spec) return null;
+  return {
+    assetId: `model:${spec.id}`,
+    modelId: spec.id,
+    name: spec.name,
+    category: spec.category,
+    version: spec.version || MODEL_ASSET_VERSION,
+    size: [...spec.size] as Vec3,
+    slots: spec.slots ? [...spec.slots] : ["color"],
+    anchor: spec.anchor || "ground",
+    license: spec.license || "builtin-procedural",
+    ...(spec.thumbnail ? { thumbnail: spec.thumbnail } : {}),
+    parametric: PARAMETRIC_RECT_IDS.has(spec.id),
+    color: spec.color,
+    keywords: spec.keywords,
+  };
+}
 
 /** 模型目录：id 是稳定契约（AI prompt / 场景存档都依赖它，禁止改名） */
 export const MODEL_CATALOG: StageModelSpec[] = [
@@ -89,6 +134,7 @@ export const MODEL_CATALOG: StageModelSpec[] = [
 ];
 
 export const MODEL_BY_ID: ReadonlyMap<string, StageModelSpec> = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
+// 注：PARAMETRIC_RECT_IDS 定义在下方，getModelAssetManifest 运行时才读取它，安全。
 
 /** 常见别名（旧习惯 / AI 简写）→ 稳定 id */
 const MODEL_ALIASES: Record<string, string> = {
@@ -570,9 +616,10 @@ export function useStage3dModelLibrary(deps: Stage3dModelDeps): void {
 }
 
 // ── 侧栏 UI：搜索 / 分类 / 点卡片加入场景 ──────────────────────────
-export function Stage3dModelLibraryPanel({ onAdd }: { onAdd: (modelId: string) => void }) {
+export function Stage3dModelLibraryPanel({ onAdd, selectedModel, onSwap }: { onAdd: (modelId: string) => void; selectedModel?: { id: string; name: string; modelId?: string } | null; onSwap?: (modelId: string) => void }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<"all" | ModelCategoryId>("all");
+  const [swapMode, setSwapMode] = useState(false);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return MODEL_CATALOG.filter((m) => {
@@ -602,6 +649,14 @@ export function Stage3dModelLibraryPanel({ onAdd }: { onAdd: (modelId: string) =
           </button>
         ))}
       </div>
+      {selectedModel && onSwap ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <button type="button" className={`chip${swapMode ? " on" : ""}`} onClick={() => setSwapMode((v) => !v)}>
+            {swapMode ? "退出换资产" : `换资产：当前选中「${selectedModel.name}」`}
+          </button>
+          {swapMode ? <span className="muted tiny">点下方模型卡片替换选中实体的外观；保留位置/旋转/缩放</span> : null}
+        </div>
+      ) : null}
       <div className="muted tiny">{filtered.length} / {MODEL_CATALOG.length} 个内置模型</div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
         {filtered.map((m) => (
@@ -609,7 +664,7 @@ export function Stage3dModelLibraryPanel({ onAdd }: { onAdd: (modelId: string) =
             key={m.id}
             type="button"
             title={`${m.name}（${m.id}）· ${m.size.join("×")} m`}
-            onClick={() => onAdd(m.id)}
+            onClick={() => { if (swapMode && selectedModel && onSwap) onSwap(m.id); else onAdd(m.id); }}
             style={{
               display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2,
               padding: "6px 7px", borderRadius: 8, cursor: "pointer", textAlign: "left",

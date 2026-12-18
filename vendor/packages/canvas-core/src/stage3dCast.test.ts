@@ -149,6 +149,16 @@ describe("castActorFromCharacter", () => {
     expect(a.rotationY).toBe(0);
   });
 
+  it("T1.5：投递角色写入稳定 character: assetId；无 id 退回 humanoid 组合", () => {
+    const a1 = castActorFromCharacter({ id: "char_42", name: "甲", human_variant: "male_std" });
+    const a2 = castActorFromCharacter({ id: "char_43", name: "乙", human_variant: "male_std" });
+    expect(a1.assetId).toBe("character:char_42");
+    expect(a2.assetId).toBe("character:char_43");
+    expect(a1.assetId).not.toBe(a2.assetId);
+    const anon = castActorFromCharacter({ name: "匿名", gender: "女", human_variant: "female_std" });
+    expect(anon.assetId).toBe("humanoid:female_std:long");
+  });
+
   it("匿名人偶有兜底名字，不产生空名", () => {
     expect(castActorFromCharacter({}).name).toBe("角色");
     expect(castActorFromCharacter({ name: "" }).name).toBe("角色");

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import type { AspectId, GroundPreset, LightPreset, StageActor, StageCamera } from "./Stage3D";
 import type { PoseKeyframe } from "./riggedHumanoid";
+import { useCanvasStore } from "./store";
 import {
   SCENE_SPEC_VERSION,
   stageStateToSceneSpec,
@@ -140,6 +141,9 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
   depsRef.current = deps;
   const revisionRef = useRef(0);
   const baseRef = useRef<SceneSpec | null>(null);
+  const storeCharacters = useCanvasStore((s) => s.characters);
+  const knownCharRef = useRef(storeCharacters);
+  knownCharRef.current = storeCharacters;
 
   const snapshotOf = (d: Stage3dSceneIODeps, revision: number): SceneSpec =>
     stageStateToSceneSpec(
@@ -212,7 +216,10 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
       applyScene: (input) => {
         const dryRun = Boolean(input.dry_run);
         if (input.scene != null) {
-          const normalized = normalizeSceneSpec(input.scene, { source: input.source || "agent", adapter: "sceneSpec-0.1" });
+          const knownCharacterIds = knownCharRef.current.length > 0
+            ? new Set(knownCharRef.current.map((c) => String(c.id || "")).filter(Boolean))
+            : undefined;
+          const normalized = normalizeSceneSpec(input.scene, { source: input.source || "agent", adapter: "sceneSpec-0.1", knownCharacterIds });
           if (normalized.errors.length) {
             return { ok: false, applied: false, queued: false, dryRun, errors: normalized.errors, warnings: normalized.warnings, message: "场景校验失败，未修改" };
           }

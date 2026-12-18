@@ -11,7 +11,7 @@
 // - 所有写入走 normalizeSceneSpec / applyScenePatch：有 error 就整批拒绝，不静默半应用
 //
 import type { StageActor, StageCamera } from "./Stage3D";
-import { MODEL_BY_ID, PARAMETRIC_RECT_IDS, type Vec3 } from "./stage3dModelLibrary";
+import { MODEL_BY_ID, MODEL_ASSET_VERSION, PARAMETRIC_RECT_IDS, type Vec3 } from "./stage3dModelLibrary";
 
 export type { Vec3 };
 export const SCENE_SPEC_VERSION = "0.1";
@@ -46,6 +46,8 @@ export type SceneEntity = {
   color: string;
   /** 仅基础矩形族支持：宽×高×深（米）。不传=用模型目录默认尺寸 */
   size?: Vec3;
+  /** 资产版本（模型缺省 = 目录当前版本 1.0.0；character 资产可带角色版本） */
+  assetVersion?: string;
   /** humanoid 资产参数 */
   variant?: string;
   hairStyle?: string;
@@ -156,6 +158,7 @@ export function assetIdForActor(a: StageActor): string {
     return `model:${mid}`;
   }
   if (a.kind === "actor") {
+    if (a.assetId && (a.assetId.startsWith("character:") || a.assetId.startsWith("humanoid:") || a.assetId.startsWith("actor:"))) return a.assetId;
     return `humanoid:${a.variant || "male_std"}:${a.hairStyle || "none"}`;
   }
   return `prop:${a.kind}`;
@@ -167,7 +170,13 @@ export function parseAssetId(assetId: string): {
   variant?: string;
   hairStyle?: string;
   propKind?: string;
+  characterId?: string;
 } | null {
+  if (assetId.startsWith("character:")) {
+    const characterId = assetId.slice("character:".length);
+    if (!characterId || characterId.length > 64) return null;
+    return { kind: "actor", characterId };
+  }
   if (assetId.startsWith("model:")) {
     const modelId = assetId.slice("model:".length);
     if (!MODEL_BY_ID.has(modelId)) return null;
@@ -221,6 +230,7 @@ function normalizeEntity(
   seenIds: Set<string>,
   errors: ValidationIssue[],
   warnings: ValidationIssue[],
+  knownCharacterIds?: ReadonlySet<string>,
 ): SceneEntity | null {
   const path = `entities[${idx}]`;
   if (!isObj(raw)) {
@@ -256,6 +266,10 @@ function normalizeEntity(
   }
   if (!parsed) {
     errors.push(issue("UNKNOWN_ASSET", `${path}.assetId`, `未知或缺失的资产：${assetRaw || "(空)"}`));
+    return null;
+  }
+  if (parsed.kind === "actor" && assetRaw.startsWith("character:") && knownCharacterIds && !knownCharacterIds.has(parsed.characterId || "")) {
+    errors.push(issue("UNKNOWN_CHARACTER", `${path}.assetId`, `未知角色资产：${assetRaw}`));
     return null;
   }
   if (raw.kind && typeof raw.kind === "string" && raw.kind !== parsed.kind) {
@@ -306,8 +320,8 @@ function normalizeEntity(
   };
 
   if (parsed.kind === "actor") {
-    entity.variant = parsed.variant;
-    entity.hairStyle = parsed.hairStyle;
+    entity.variant = typeof raw.variant === "string" && raw.variant.trim() ? raw.variant.trim().slice(0, 30) : (parsed.variant || "male_std");
+    entity.hairStyle = typeof raw.hairStyle === "string" && raw.hairStyle.trim() ? raw.hairStyle.trim().slice(0, 30) : (parsed.hairStyle || "none");
     if (isObj(raw.pose)) {
       const pose: Record<string, number> = {};
       let poseOk = true;
@@ -319,6 +333,13 @@ function normalizeEntity(
       else warnings.push(issue("INVALID_POSE", `${path}.pose`, "pose 含非有限数字，已忽略"));
     }
   }
+
+  if (typeof raw.assetVersion === "string" && /^[A-Za-z0-9_.-]{1,24}$/.test(raw.assetVersion)) {
+    entity.assetVersion = raw.assetVersion;
+  } else if (raw.assetVersion != null) {
+    warnings.push(issue("INVALID_ASSET_VERSION", `${path}.assetVersion`, "assetVersion 只能含字母数字 _ . -（≤24），已忽略"));
+  }
+  if (parsed.kind === "model" && !entity.assetVersion) entity.assetVersion = MODEL_ASSET_VERSION;
 
   if (parsed.kind === "model" && parsed.modelId) {
     if (PARAMETRIC_RECT_IDS.has(parsed.modelId)) {
@@ -429,7 +450,7 @@ function checkOverlaps(entities: SceneEntity[], warnings: ValidationIssue[]): vo
 }
 
 /** 归一化 + 校验：返回可安全写入的 SceneSpec（即使有 errors，返回的是尽力构造的只读诊断结果） */
-export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapter?: string } = {}): SceneValidation {
+export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapter?: string; knownCharacterIds?: ReadonlySet<string> } = {}): SceneValidation {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const base = emptyScene();
@@ -466,7 +487,7 @@ export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapte
   }
   let modelCount = 0;
   for (let i = 0; i < rawEntities.length && i < SCENE_LIMITS.maxEntities; i++) {
-    const e = normalizeEntity(rawEntities[i], i, seenIds, errors, warnings);
+    const e = normalizeEntity(rawEntities[i], i, seenIds, errors, warnings, opts.knownCharacterIds);
     if (!e) continue;
     if (e.kind === "model") {
       modelCount++;
@@ -561,6 +582,8 @@ export function stageStateToSceneSpec(
       scale: a.scale,
       color: a.color || FALLBACK_COLOR,
     };
+    if (kind === "model") base.assetVersion = a.assetVersion || MODEL_ASSET_VERSION;
+    else if (a.assetVersion) base.assetVersion = a.assetVersion;
     if (kind === "model" && a.dims) base.size = copyVec(a.dims);
     if (kind === "actor") {
       base.variant = a.variant || "male_std";
@@ -619,6 +642,7 @@ export function sceneSpecToStageState(scene: SceneSpec): StageSceneSnapshot {
       position: copyVec(e.position),
       rotationY: degToRad(e.rotationYDeg),
       scale: e.scale,
+      ...(e.assetVersion ? { assetVersion: e.assetVersion } : {}),
     };
     if (e.kind === "model") {
       const mid = e.assetId.startsWith("model:") ? e.assetId.slice("model:".length) : "cube";

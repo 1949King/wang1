@@ -115,10 +115,15 @@ function uid(prefix: string): string {
  */
 export function castActorFromCharacter(c: CastSource, opts: { index?: number } = {}): StageActor {
   const variant = variantFromCharacter(c);
+  const hairStyle = hairStyleFromCharacter(c);
+  const cid = typeof c?.id === "string" ? c.id.trim() : "";
+  // T1.5（2026-12-18）：角色库投递写入稳定资产身份；无 id 才退回体型+发型组合。
+  // 两个同体型同发型的不同角色必须能被 sceneSpec / patch 区分，不能只靠 variant+hairStyle。
   return {
     id: uid("actor"),
     name: String(c?.name || "角色"),
     kind: "actor",
+    assetId: cid ? `character:${cid}` : `humanoid:${variant}:${hairStyle}`,
     color: colorForCharacter(c),
     position: [(opts.index ?? 0) * 0.9 - 1, 0, 0],
     rotationY: 0,
@@ -127,7 +132,7 @@ export function castActorFromCharacter(c: CastSource, opts: { index?: number } =
     scale: VARIANT_SCALE[variant],
     pose: defaultPose(),
     variant,
-    hairStyle: hairStyleFromCharacter(c),
+    hairStyle,
   };
 }
 

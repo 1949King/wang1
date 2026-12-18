@@ -16,6 +16,8 @@ import {
   _resetStage3dModelChannelForTest,
   _pendingStage3dModelCountForTest,
   Stage3dModelLibraryPanel,
+  getModelAssetManifest,
+  MODEL_ASSET_VERSION,
 } from "./stage3dModelLibrary";
 import type { StageActor } from "./Stage3D";
 import rawStage3d from "./Stage3D.tsx?raw";
@@ -72,6 +74,22 @@ describe("3D 模型库 · 目录", () => {
     const g = makeLibraryModel("no_such_model", "#ff0000");
     expect(g.userData.modelId).toBe("cube");
     expect(g.userData.propBody).toBe(true);
+  });
+});
+
+describe("3D 模型库 · 资产清单", () => {
+  it("资产清单元数据：assetId/版本/槽位/锚点/许可/参数化标记稳定", () => {
+    const m = getModelAssetManifest("panel");
+    expect(m).not.toBeNull();
+    expect(m!.assetId).toBe("model:panel");
+    expect(m!.version).toBe(MODEL_ASSET_VERSION);
+    expect(m!.slots).toEqual(["color"]);
+    expect(m!.anchor).toBe("ground");
+    expect(m!.license).toBe("builtin-procedural");
+    expect(m!.parametric).toBe(true);
+    expect(m!.size).toEqual([2, 1.2, 0.06]);
+    expect(getModelAssetManifest("tree")!.parametric).toBe(false);
+    expect(getModelAssetManifest("no_such")).toBeNull();
   });
 });
 
@@ -205,7 +223,8 @@ describe("3D 模型库 · AI 通道", () => {
     expect(rawStage3d).toContain('kind: "actor" | "box" | "cylinder" | "sphere" | "half-dome" | "chair" | "table" | "model"');
     expect(rawPropFactory).toContain('if (kind === "model") return makeLibraryModel(modelId, color, dims);');
     expect(rawStage3d).toContain("makeProp(a.kind, a.color, a.modelId, a.dims)");
-    expect(rawStage3d).toContain("<Stage3dModelLibraryPanel onAdd={addLibraryModel} />");
+    expect(rawStage3d).toContain("Stage3dModelLibraryPanel onAdd={addLibraryModel}");
+    expect(rawStage3d).toContain("onSwap={swapLibraryModel}");
     expect(rawStage3d).toContain("useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo })");
     // 冻结文件行数守卫：改动后仍在基线 +30 以内
     expect(rawStage3d.split("\n").length).toBeLessThanOrEqual(4654);

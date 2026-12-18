@@ -189,11 +189,60 @@ describe("SceneSpec v0.1 · diff / patch 原子应用", () => {
     expect(bad.scene).toEqual(before);
   });
 
+  it("T1.5：character assetId 保留独立角色身份；两个同体型发型角色可区分", () => {
+    const state = sampleState();
+    state.actors.push(
+      { ...state.actors[0], id: "a_2", name: "角色 B", assetId: "character:char_b" },
+      { ...state.actors[0], id: "a_3", name: "角色 C", assetId: "character:char_c" },
+    );
+    (state.actors[0] as StageActor).assetId = "character:char_a";
+    const scene = stageStateToSceneSpec(state);
+    expect(scene.entities.filter((e) => e.assetId.startsWith("character:")).map((e) => e.assetId)).toEqual(["character:char_a", "character:char_b", "character:char_c"]);
+    expect(scene.entities.filter((e) => e.assetId.startsWith("character:")).map((e) => e.id)).toEqual(["a_1", "a_2", "a_3"]);
+    const norm = normalizeSceneSpec(JSON.parse(JSON.stringify(scene)), { knownCharacterIds: new Set(["char_a", "char_b", "char_c"]) });
+    expect(norm.errors).toEqual([]);
+    const back = sceneSpecToStageState(norm.scene);
+    const backA = back.actors.find((a) => a.id === "a_1")!;
+    const backB = back.actors.find((a) => a.id === "a_2")!;
+    expect(backA.assetId).toBe("character:char_a");
+    expect(backB.assetId).toBe("character:char_b");
+    expect(backB.name).toBe("角色 B");
+    // 只移动 b，不影响 c
+    const moved = JSON.parse(JSON.stringify(norm.scene)) as SceneSpec;
+    moved.entities.find((e) => e.id === "a_2")!.position = [4, 0, -1];
+    const patch = diffSceneSpec(norm.scene, moved);
+    expect(patch.ops.length).toBe(1);
+    expect(patch.ops[0]).toMatchObject({ op: "update_entity", id: "a_2" });
+    // 未知 character 资产按已知角色表拒绝
+    const unknown = normalizeSceneSpec({ schemaVersion: "0.1", entities: [{ id: "x", assetId: "character:ghost" }] }, { knownCharacterIds: new Set(["char_a"]) });
+    expect(unknown.errors.some((e) => e.code === "UNKNOWN_CHARACTER")).toBe(true);
+    // 未提供已知角色表时只做结构校验（兼容离线场景编辑器）
+    const offline = normalizeSceneSpec({ schemaVersion: "0.1", entities: [{ id: "x", assetId: "model:wall" }] });
+    expect(offline.errors).toEqual([]);
+  });
+
+  it("T1.5：模型实体默认 assetVersion=1.0.0；非法版本给 warning 并忽略配置但模型仍用默认", () => {
+    const scene = stageStateToSceneSpec(sampleState());
+    const model = scene.entities.find((e) => e.assetId === "model:wall")!;
+    expect(model.assetVersion).toBe("1.0.0");
+    const norm = normalizeSceneSpec({ schemaVersion: "0.1", entities: [{ id: "x", assetId: "model:cube", assetVersion: "bad version!" }] });
+    expect(norm.errors).toEqual([]);
+    expect(norm.scene.entities[0].assetVersion).toBe("1.0.0");
+    expect(norm.warnings.some((w) => w.code === "INVALID_ASSET_VERSION")).toBe(true);
+    const kept = normalizeSceneSpec({ schemaVersion: "0.1", entities: [{ id: "x", assetId: "model:cube", assetVersion: "1.2.0" }] });
+    expect(kept.scene.entities[0].assetVersion).toBe("1.2.0");
+    const char = normalizeSceneSpec({ schemaVersion: "0.1", entities: [{ id: "c", assetId: "character:hero", assetVersion: "2.0.0" }] });
+    expect(char.scene.entities[0].assetVersion).toBe("2.0.0");
+    expect(char.scene.entities[0].kind).toBe("actor");
+  });
+
   it("parseAssetId / assetIdForActor 命名稳定", () => {
     expect(parseAssetId("model:wall")?.kind).toBe("model");
     expect(parseAssetId("humanoid:female_std:long")).toEqual({ kind: "actor", variant: "female_std", hairStyle: "long" });
     expect(parseAssetId("prop:chair")?.propKind).toBe("chair");
     expect(parseAssetId("model:unknown")).toBeNull();
+    expect(parseAssetId("character:hero-1")).toEqual({ kind: "actor", characterId: "hero-1" });
+    expect(assetIdForActor({ id: "x", name: "角色", kind: "actor", assetId: "character:hero-1", color: "#fff", position: [0, 0, 0], rotationY: 0, scale: 1 })).toBe("character:hero-1");
     expect(assetIdForActor({ id: "x", name: "x", kind: "model", modelId: "cube", color: "#fff", position: [0, 0, 0], rotationY: 0, scale: 1 })).toBe("model:cube");
   });
 });
