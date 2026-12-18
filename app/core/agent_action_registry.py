@@ -136,6 +136,10 @@ _CANVAS_ACTION_ROWS: Tuple[Tuple[str, str, str, str], ...] = (
     ("stage3dTextPlan", "safe", "canvas_write", "文本 → 3D 机位：自然语言/剧本 → 机位+运镜计划并应用到 3D 导演台"),
     # 3D 模型库 → AI 搭场景（2026-12-18）：AI 用程序化模型 id + 位置/旋转/缩放搭白模，先预演少生成视频。
     ("stage3dModelScene", "safe", "canvas_write", "AI 用内置模型库搭 3D 场景：items 数组（modelId/pos/rot/scale/color）→ 应用到 3D 导演台"),
+    # SceneSpec v0.1 双向通道（2026-12-18）：导出供 AI 修改；应用场景/patch 回导演台。
+    ("stage3dSceneExport", "safe", "read", "3D 导演台导出当前 SceneSpec v0.1 场景 JSON（供 AI 修改）"),
+    ("stage3dSceneExportPatch", "safe", "read", "3D 导演台导出相对上次应用基线的增量 patch"),
+    ("stage3dSceneApply", "safe", "canvas_write", "把 SceneSpec 场景或 patch 应用到 3D 导演台（支持 dry_run 预检）"),
     # 多角色配音编排（2026-10-15）：剧本 → 逐句角色路由 TTS → 配音时长反推镜头时长 →
     # 配音轨落时间线。复用既有 voice_generator 引擎链与唯一入轨通道，不新建第二条链路；
     # 查不到角色音色时诚实降级（degraded）用默认声线，不伪造。

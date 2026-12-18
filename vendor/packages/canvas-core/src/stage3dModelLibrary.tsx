@@ -1,16 +1,16 @@
-/**
- * 3D 导演台 · 程序化模型库（Blender 式添加/摆放的轻量实现）
- * ============================================================
- * 为什么用程序化几何而不是外部 GLB：
- *   · 零外部资源、零网络请求，首屏/导演台分包不增体积；
- *   · 每个条目都有稳定 modelId + 中文名 + 尺寸，AI 可以用极短的场景规格
- *     （stage3dModelScene: [{modelId:"wall", pos:[0,0,-2], rot:0}]）搭白模预演，
- *     不必先生成图片/视频 ⇒ 明显降低视频生成的 token 消耗；
- *   · 全部模型是「主色可替换」的 MeshStandardMaterial，几何/材质由
- *     disposeObject3D 正常回收。
- *
- * 注意：本文件不在 stage3d-core 冻结区；Stage3D.tsx 只做薄接线（3 行）。
- */
+//
+// 3D 导演台 · 程序化模型库（Blender 式添加/摆放的轻量实现）
+// ============================================================
+// 为什么用程序化几何而不是外部 GLB：
+// · 零外部资源、零网络请求，首屏/导演台分包不增体积；
+// · 每个条目都有稳定 modelId + 中文名 + 尺寸，AI 可以用极短的场景规格
+// （stage3dModelScene: [{modelId:"wall", pos:[0,0,-2], rot:0}]）搭白模预演，
+// 不必先生成图片/视频 ⇒ 明显降低视频生成的 token 消耗；
+// · 全部模型是「主色可替换」的 MeshStandardMaterial，几何/材质由
+// disposeObject3D 正常回收。
+//
+// 注意：本文件不在 stage3d-core 冻结区；Stage3D.tsx 只做薄接线（3 行）。
+//
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import * as THREE from "three";
@@ -113,7 +113,12 @@ export type NormalizedModelPlacement = {
   position: Vec3;
   rotationY: number;
   scale: number;
+  /** 仅基础矩形族可自定义宽×高×深（米） */
+  size?: Vec3;
 };
+
+/** 支持 size:[w,h,d] 参数化宽高的基础矩形族（其余模型只用整体 scale） */
+export const PARAMETRIC_RECT_IDS: ReadonlySet<string> = new Set(["cube", "cuboid", "plane", "panel", "beam", "column_square"]);
 
 function num(v: unknown, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -153,7 +158,21 @@ export function normalizeModelPlacements(raw: unknown): { items: NormalizedModel
     const scale = clamp(num(obj.scale, 1), 0.1, 6);
     const color = typeof obj.color === "string" && HEX_RE.test(obj.color) ? obj.color : spec.color;
     const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 40) : spec.name;
-    items.push({ modelId, name, color, position, rotationY, scale });
+    let size: Vec3 | undefined;
+    const rawSize = obj.size ?? obj.dims;
+    if (PARAMETRIC_RECT_IDS.has(spec.id) && rawSize != null) {
+      if (Array.isArray(rawSize) && rawSize.length >= 3 && rawSize.slice(0, 3).every((v) => Number.isFinite(Number(v)))) {
+        size = [
+          clamp(Number(rawSize[0]), 0.05, 30),
+          clamp(Number(rawSize[1]), 0.05, 30),
+          clamp(Number(rawSize[2]), 0.05, 30),
+        ];
+      } else {
+        errors.push(`第 ${i + 1} 项 size 无效（需 [宽,高,深] 正数）`);
+        continue;
+      }
+    }
+    items.push({ modelId, name, color, position, rotationY, scale, ...(size ? { size } : {}) });
   }
   return { items, errors };
 }
@@ -176,6 +195,7 @@ export function buildModelActor(modelId: string, index = 0, placement?: Partial<
     position: placement?.position || [0.8 + (index % 3) * 0.4, 0, 0.8 + Math.floor(index / 3) * 0.4],
     rotationY: placement?.rotationY ?? 0,
     scale: placement?.scale ?? 1,
+    ...(placement?.size ? { dims: placement.size } : {}),
   };
 }
 
@@ -239,15 +259,15 @@ const METAL = "#7c8590";
 const GLASS = "#8fc7e8";
 
 /** 每种模型的程序化几何：尺寸必须与 MODEL_CATALOG.size 对齐（单测校验） */
-export function buildModelGeometry(modelId: string, color: string): THREE.Group {
+export function buildModelGeometry(modelId: string, color: string, size?: Vec3): THREE.Group {
   const g = new THREE.Group();
   switch (modelId) {
-    case "cube": addBox(g, color, [1, 1, 1], [0, 0.5, 0]); break;
-    case "cuboid": addBox(g, color, [1.6, 0.9, 0.8], [0, 0.45, 0]); break;
-    case "plane": addBox(g, color, [4, 0.04, 4], [0, 0.02, 0]); break;
-    case "panel": addBox(g, color, [2, 1.2, 0.06], [0, 0.6, 0]); break;
-    case "beam": addBox(g, color, [3, 0.18, 0.18], [0, 0.09, 0]); break;
-    case "column_square": addBox(g, color, [0.45, 2.6, 0.45], [0, 1.3, 0]); break;
+    case "cube": { const s = size ?? [1, 1, 1]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
+    case "cuboid": { const s = size ?? [1.6, 0.9, 0.8]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
+    case "plane": { const s = size ?? [4, 0.04, 4]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
+    case "panel": { const s = size ?? [2, 1.2, 0.06]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
+    case "beam": { const s = size ?? [3, 0.18, 0.18]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
+    case "column_square": { const s = size ?? [0.45, 2.6, 0.45]; addBox(g, color, s, [0, s[1] / 2, 0]); break; }
     case "cylinder": addCyl(g, color, 0.4, 0.4, 1.2, [0, 0.6, 0], { seg: 24 }); break;
     case "sphere": addSphere(g, color, 0.4, [0, 0.4, 0], { seg: 20 }); break;
     case "cone": addCyl(g, color, 0, 0.55, 1.2, [0, 0.6, 0], { seg: 24 }); break;
@@ -453,9 +473,10 @@ export function buildModelGeometry(modelId: string, color: string): THREE.Group 
 }
 
 /** 实例化一个模型库模型（Stage3D 的 makeProp 唯一入口） */
-export function makeLibraryModel(modelId: string | undefined, color?: string): THREE.Object3D {
+export function makeLibraryModel(modelId: string | undefined, color?: string, dims?: Vec3): THREE.Object3D {
   const spec = (modelId && MODEL_BY_ID.get(modelId)) || MODEL_BY_ID.get("cube")!;
-  const g = buildModelGeometry(spec.id, color || spec.color);
+  const useDims = dims && PARAMETRIC_RECT_IDS.has(spec.id) ? dims : undefined;
+  const g = buildModelGeometry(spec.id, color || spec.color, useDims);
   g.name = `model:${spec.id}`;
   g.userData.modelId = spec.id;
   g.userData.propBody = true;

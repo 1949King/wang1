@@ -84,7 +84,9 @@ import { CameraRecorder } from "./cameraRecorder";
 import { disposeObject3D, isWorldVisible, readRenderTargetToDataURL } from "./stage3dGlUtils";
 import { Stage3dCastPanel, useStage3dCast } from "./stage3dCast";
 import { useStage3dLighting } from "./stage3dLighting";
-import { Stage3dModelLibraryPanel, makeLibraryModel, buildModelActor, useStage3dModelLibrary } from "./stage3dModelLibrary";
+import { Stage3dModelLibraryPanel, buildModelActor, useStage3dModelLibrary } from "./stage3dModelLibrary";
+import { makeProp } from "./stage3dPropFactory";
+import { Stage3dSceneIOSection, useStage3dSceneIO } from "./stage3dSceneIO";
 import CommandPalette, { isTypingTarget, type CommandItem } from "./CommandPalette";
 export type StageActor = {
   id: string;
@@ -96,6 +98,10 @@ export type StageActor = {
   scale: number;
   /** 模型库实例 id（kind === "model" 时生效） */
   modelId?: string;
+  /** 稳定资产引用（SceneSpec：model:<id> / humanoid:... / prop:<kind>） */
+  assetId?: string;
+  /** 基础矩形族参数化宽×高×深（米），仅 kind === "model" 生效 */
+  dims?: [number, number, number];
   /** 体素骨骼关节角（度） */
   pose?: JointPose;
   /** 体型预设（仅 kind==="actor" 时生效） */
@@ -403,81 +409,6 @@ function loadScene(): ScenePersist | null {
 
 function actorPose(a: StageActor): JointPose {
   return a.pose ? mergePose(defaultPose(), a.pose) : defaultPose();
-}
-
-function makeProp(kind: StageActor["kind"], color: string, modelId?: string): THREE.Object3D {
-  if (kind === "actor") {
-    return makeRiggedHumanoid(color, defaultPose());
-  }
-  if (kind === "model") return makeLibraryModel(modelId, color);
-  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
-  if (kind === "box") {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.6), mat);
-    mesh.position.y = 0.3;
-    mesh.castShadow = true;
-    return mesh;
-  }
-  if (kind === "cylinder") {
-    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.8, 16), mat);
-    mesh.position.y = 0.4;
-    mesh.castShadow = true;
-    return mesh;
-  }
-  if (kind === "sphere") {
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.35, 24, 16), mat);
-    mesh.position.y = 0.35;
-    mesh.castShadow = true;
-    return mesh;
-  }
-  if (kind === "half-dome") {
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.5, 24, 16, 0, Math.PI * 2, 0, Math.PI / 2), mat);
-    mesh.position.y = 0;
-    mesh.castShadow = true;
-    return mesh;
-  }
-  if (kind === "chair") {
-    const group = new THREE.Group();
-    const seatMat = new THREE.MeshStandardMaterial({ color, roughness: 0.7 });
-    const legMat = new THREE.MeshStandardMaterial({ color: "#3a3a3a", roughness: 0.5 });
-    const seat = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.05, 0.5), seatMat);
-    seat.position.y = 0.45;
-    seat.castShadow = true;
-    seat.userData.propBody = true;
-    group.add(seat);
-    const back = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.04), seatMat);
-    back.position.set(0, 0.72, -0.22);
-    back.castShadow = true;
-    back.userData.propBody = true;
-    group.add(back);
-    for (const [x, z] of [[-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2], [0.2, 0.2]]) {
-      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.45, 8), legMat);
-      leg.position.set(x, 0.225, z);
-      leg.castShadow = true;
-      group.add(leg);
-    }
-    return group;
-  }
-  if (kind === "table") {
-    const group = new THREE.Group();
-    const topMat = new THREE.MeshStandardMaterial({ color, roughness: 0.5 });
-    const legMat = new THREE.MeshStandardMaterial({ color: "#3a3a3a", roughness: 0.4 });
-    const top = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.06, 0.7), topMat);
-    top.position.y = 0.75;
-    top.castShadow = true;
-    top.userData.propBody = true;
-    group.add(top);
-    for (const [x, z] of [[-0.5, -0.28], [0.5, -0.28], [-0.5, 0.28], [0.5, 0.28]]) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.75, 0.05), legMat);
-      leg.position.set(x, 0.375, z);
-      leg.castShadow = true;
-      group.add(leg);
-    }
-    return group;
-  }
-  const fallback = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), mat);
-  fallback.position.y = 0.25;
-  fallback.castShadow = true;
-  return fallback;
 }
 
 function defaultActors(): StageActor[] {
@@ -1481,7 +1412,16 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
           (obj!.userData.meshStyle !== RIG_MESH_STYLE ||
             obj!.userData.variant !== (a.variant || "male_std") ||
             obj!.userData.hairStyle !== (a.hairStyle || "none"));
-        if (staleActor && obj) {
+        const staleProp =
+          Boolean(obj) &&
+          a.kind !== "actor" &&
+          obj!.userData.kind !== undefined &&
+          (obj!.userData.kind !== a.kind ||
+            obj!.userData.color !== a.color ||
+            (a.kind === "model" &&
+              (obj!.userData.modelId !== (a.modelId || "cube") ||
+                obj!.userData.dimsKey !== (a.dims ? a.dims.join("x") : ""))));
+        if ((staleActor || staleProp) && obj) {
           api.scene.remove(obj);
           disposeObject3D(obj);
           api.objects.delete(a.id);
@@ -1491,8 +1431,11 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
           obj =
             a.kind === "actor"
               ? makeRiggedHumanoid(a.color, actorPose(a), a.variant || "male_std", a.hairStyle || "none")
-              : makeProp(a.kind, a.color, a.modelId);
+              : makeProp(a.kind, a.color, a.modelId, a.dims);
           obj.userData.id = a.id;
+          obj.userData.kind = a.kind;
+          obj.userData.color = a.color;
+          if (a.kind === "model") obj.userData.dimsKey = a.dims ? a.dims.join("x") : "";
           api.scene.add(obj);
           api.objects.set(a.id, obj);
           spawned = true;
@@ -2146,6 +2089,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
   // 缺口①「角色库 → 3D 导演台」消费端。必须放在 pushUndo 之后（它是 const，放前面会 TDZ）。
   useStage3dCast({ actors, setActors, setSelectedId, setSceneMode, onStatus, pushUndo });
   useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo });
+  useStage3dSceneIO({ actors, cameras, fov, aspect, activeCamId, lightPreset, groundPreset, poseTracks, setActors, setCameras, setFov, setAspect, setActiveCamId, setLightPreset, setGroundPreset, setPoseTracks, setSelectedId, onStatus, pushUndo });
 
   // 24 位灯位 → 3D 灯光消费端（2026-10-12）。与上一行同族通道；只在 seq 变化时应用，
   // 故首次 render 的 apiRef.current=null 无害（用户点灯位时场景必已初始化）。
@@ -3863,7 +3807,12 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
 
       <aside className="stage3d-panel">
         <div className="stage3d-title">3D 导演台</div>
-        {railTab === "model" ? <Stage3dModelLibraryPanel onAdd={addLibraryModel} /> : null}
+        {railTab === "model" ? (
+          <>
+            <Stage3dModelLibraryPanel onAdd={addLibraryModel} />
+            <Stage3dSceneIOSection />
+          </>
+        ) : null}
         {railTab === "frame" ? (
           <>
             <div className="section-title">选择画幅比例</div>

@@ -195,3 +195,11 @@
 - AI 通道不走冻结 `store.ts`：`stage3dModelLibrary.tsx` 内 `requestStage3dModelScene` + `setStage3dModelHandler` 队列；3D 台未挂载先排队、打开自动消费；`clear:true` 只清 `kind==="model"`，绝不动人模/机位/旧几何体；`pos` 米、`rot` 绕 Y **度**、`scale 0.1–6`、每次 ≤160，未知模型逐条报错。
 - Agent 动作 `stage3dModelScene`（safe/canvas_write/免费）登记在 `agent_action_registry._CANVAS_ACTION_ROWS`；prompt 由 `agent_policy.canvas_tools_prompt_block` 附上紧凑 40 模型目录；`AgentPanel.tsx` case 调 `requestStage3dModelScene`。能力名自动派生 `canvas.stage3d_model_scene`。
 - 模型库只做白模预演/构图，没有碰撞/布尔/GLB 导入；不要把它宣传成完整 Blender。新测试：vitest 13 项 + Python 5 项；全量 vitest 946 passed，tsc 37=基线，canvas build 通过。
+
+## 十七、SceneSpec v0.1 与场景双向通道（2026-12-18）
+- 中立场景协议 = `vendor/packages/canvas-core/src/sceneSpec.ts`（v0.1）：`SceneSpec` 实体 `assetId` 命名 `model:<id>` / `humanoid:<variant>:<hairStyle>` / `prop:<legacy>`；基础矩形 `size:[w,h,d]`（0.05–30m）。**写入必须先 `normalizeSceneSpec`；有 errors 整包不改**。
+- `stageStateToSceneSpec` ↔ `sceneSpecToStageState`；`diffSceneSpec(before, after)` 只发变化实体；`applyScenePatch(base, patch, expectedRevision)` 原子应用并 revision+1，冲突返回 `REVISION_CONFLICT`；`stage3dSceneIO.tsx` 模块队列 `requestStage3dSceneExport / ExportPatch / Apply`，3D 未挂载 apply 排队（内存，刷新丢）、export 明确失败。
+- `Stage3D` 接线走 `useStage3dSceneIO`（保存基线快照、apply 时 pushUndo+写 setters）；`staleProp` 判定必须包含 `userData.kind/modelId/dimsKey/color`，否则 patch 改尺寸/改色/换模型不会重建 Three 对象。
+- `makeProp` 旧几何已抽到 `stage3dPropFactory.ts`，Stage3D 4590/4653（上限）；以后新增接线先看行数，不要再往 Stage3D 塞大块逻辑。本次有限解冻仅接线，已重锁 121 项。
+- Agent 动作：`stage3dSceneExport` / `stage3dSceneExportPatch`（read/免费）、`stage3dSceneApply`（safe/canvas_write/免费，scene|patch + expectedRevision + dry_run）。`stage3dModelScene` 保留但只追加/清模型库实例，不等同整场景替换。
+- 未做：actor.route 未入 SceneSpec；envEquirect 不替换；真实界面点击验收未做；碰撞仅 warning。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。

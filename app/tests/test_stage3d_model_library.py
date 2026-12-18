@@ -92,5 +92,7 @@ def test_frontend_and_stage_wired():
     assert "Stage3dModelLibraryPanel" in stage_src
     assert "useStage3dModelLibrary(" in stage_src
     assert 'kind === "model"' in stage_src
-    assert "makeProp(a.kind, a.color, a.modelId)" in stage_src
+    assert "makeProp(a.kind, a.color, a.modelId, a.dims)" in stage_src
+    prop_factory = (ROOT / "vendor" / "packages" / "canvas-core" / "src" / "stage3dPropFactory.ts").read_text(encoding="utf-8")
+    assert 'if (kind === "model") return makeLibraryModel(modelId, color, dims);' in prop_factory
     assert len(stage_src.splitlines()) <= 4653, "Stage3D 突破单文件规模容差"

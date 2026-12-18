@@ -50,6 +50,7 @@ import {
   summarizeDubExecute,
 } from "./dubOrchestration";
 import { requestStage3dModelScene } from "./stage3dModelLibrary";
+import { requestStage3dSceneApply, requestStage3dSceneExport, requestStage3dScenePatch } from "./stage3dSceneIO";
 
 type Attach = {
   id: string;
@@ -716,6 +717,37 @@ export default function AgentPanel({
           useCanvasStore.getState().applyStage3dCameraPlan(plan.cameras);
           push("system", `✅ 已生成 ${plan.cameras.length} 个机位并应用到 3D 导演台（可在 3D 台内微调/录制白模参考视频）`);
           break;
+        }
+        case "stage3dSceneExport": {
+          const res = requestStage3dSceneExport();
+          if (!res.ok || !res.scene) throw new Error(res.message || "场景导出失败");
+          await reply(true, { scene: res.scene, revision: res.scene.meta.revision });
+          push("system", `🧭 已导出 3D 场景（revision ${res.scene.meta.revision} · ${res.scene.entities.length} 实体 · ${res.scene.cameras.length} 机位）`);
+          return;
+        }
+        case "stage3dSceneExportPatch": {
+          const res = requestStage3dScenePatch();
+          if (!res.ok || !res.patch) throw new Error(res.message || "增量导出失败");
+          await reply(true, { patch: res.patch, baseRevision: res.patch.baseRevision, ops: res.patch.ops.length });
+          push("system", `🧩 已导出场景增量 patch（${res.patch.ops.length} 项变更，基线 revision ${res.patch.baseRevision}）`);
+          return;
+        }
+        case "stage3dSceneApply": {
+          const res = requestStage3dSceneApply({
+            scene: params.scene,
+            patch: params.patch,
+            expectedRevision: params.expectedRevision ?? null,
+            dry_run: Boolean(params.dry_run),
+            source: "agent",
+          });
+          if (!res.ok) {
+            await reply(false, { error: res.message, errors: res.errors, warnings: res.warnings });
+            push("system", `⛔ 场景应用失败：${res.errors.map((e) => e.message).slice(0, 3).join("；") || res.message}`);
+            return;
+          }
+          await reply(true, { applied: res.applied, queued: res.queued, dry_run: res.dryRun, revision: res.revision, warnings: res.warnings, message: res.message });
+          push("system", `🧭 ${res.message}（${res.dryRun ? "仅校验" : res.applied ? "已应用" : res.queued ? "待 3D 台打开应用" : "未应用"}）${res.errors.length ? `；${res.errors.length} 项问题` : ""}`);
+          return;
         }
         case "stage3dModelScene": {
           const rawItems = Array.isArray(params.items) ? params.items : Array.isArray(params.models) ? params.models : [];

@@ -19,6 +19,7 @@ import {
 } from "./stage3dModelLibrary";
 import type { StageActor } from "./Stage3D";
 import rawStage3d from "./Stage3D.tsx?raw";
+import rawPropFactory from "./stage3dPropFactory.ts?raw";
 
 describe("3D 模型库 · 目录", () => {
   it("id 唯一且分类都存在", () => {
@@ -106,6 +107,31 @@ describe("3D 模型库 · AI 场景规格", () => {
     expect(r.errors.some((e) => e.includes("160"))).toBe(true);
   });
 
+
+  it("基础矩形支持 size:[w,h,d] 参数化，实际包围盒跟随尺寸且旧默认不变", () => {
+    const r = normalizeModelPlacements([{ modelId: "panel", size: [3, 2, 0.2] }, { modelId: "cube" }]);
+    expect(r.errors).toEqual([]);
+    expect(r.items[0].size).toEqual([3, 2, 0.2]);
+    expect(r.items[1].size).toBeUndefined();
+    const g = buildModelGeometry("panel", "#ffffff", r.items[0].size);
+    g.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(g);
+    const sz = new THREE.Vector3();
+    box.getSize(sz);
+    expect(sz.x).toBeCloseTo(3, 3);
+    expect(sz.y).toBeCloseTo(2, 3);
+    expect(sz.z).toBeCloseTo(0.2, 3);
+    expect(box.min.y).toBeCloseTo(0, 3);
+    // 非矩形族即使传 size 也走默认尺寸（不报错）
+    const r2 = normalizeModelPlacements([{ modelId: "tree", size: [3, 2, 0.2] }]);
+    expect(r2.errors).toEqual([]);
+    expect(r2.items[0].size).toBeUndefined();
+    // 合法矩形族但 size 无效 → 逐条报错跳过
+    const r3 = normalizeModelPlacements([{ modelId: "cube", size: [1, "x", 1] }]);
+    expect(r3.items.length).toBe(0);
+    expect(r3.errors[0]).toContain("size");
+  });
+
   it("applyModelPlacements：clear 只清 model，保留人模与机位；可指定 ids", () => {
     const actors: StageActor[] = [
       { id: "a1", name: "人", kind: "actor", color: "#000000", position: [0, 0, 0], rotationY: 0, scale: 1 },
@@ -177,8 +203,8 @@ describe("3D 模型库 · AI 通道", () => {
 
   it("Stage3D 真的接入了模型库渲染/面板/消费 hook", () => {
     expect(rawStage3d).toContain('kind: "actor" | "box" | "cylinder" | "sphere" | "half-dome" | "chair" | "table" | "model"');
-    expect(rawStage3d).toContain('if (kind === "model") return makeLibraryModel(modelId, color);');
-    expect(rawStage3d).toContain("makeProp(a.kind, a.color, a.modelId)");
+    expect(rawPropFactory).toContain('if (kind === "model") return makeLibraryModel(modelId, color, dims);');
+    expect(rawStage3d).toContain("makeProp(a.kind, a.color, a.modelId, a.dims)");
     expect(rawStage3d).toContain("<Stage3dModelLibraryPanel onAdd={addLibraryModel} />");
     expect(rawStage3d).toContain("useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo })");
     // 冻结文件行数守卫：改动后仍在基线 +30 以内
