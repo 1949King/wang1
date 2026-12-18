@@ -14,6 +14,9 @@ import { useCanvasStore } from "./store";
 import "./codeVideoNode.css";
 import { useVideoBad, VideoUnplayable } from "./videoUnplayable";
 import { fetchPrefs, sendBlobToEditor } from "./bridge";
+import { looksLikeSceneSpec, parseSceneCodeInput, summarizeSceneForHuman } from "./sceneCodeAdapter";
+import { requestStage3dSceneApply, requestStage3dSceneExport } from "./stage3dSceneIO";
+import type { ValidationIssue } from "./sceneSpec";
 import {
   getCodeVideoJob,
   parseCodeVideoInput,
@@ -134,6 +137,32 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
     }
   };
 
+  const [sceneMsg, setSceneMsg] = useState("");
+  const [sceneIssues, setSceneIssues] = useState<ValidationIssue[]>([]);
+  const sceneMode = looksLikeSceneSpec(d.storyboardText || "");
+  const onLoadStageScene = () => {
+    setSceneIssues([]);
+    const res = requestStage3dSceneExport();
+    if (!res.ok || !res.scene) { setSceneMsg(res.message); setLocalError(res.message); return; }
+    updateNodeData(id, { storyboardText: JSON.stringify(res.scene, null, 2) });
+    setLocalError("");
+    setSceneMsg("已读取 3D 场景 v" + res.scene.meta.revision + "（" + res.scene.entities.length + " 实体）；可复制给大模型修改");
+  };
+  const onApplyScene = () => {
+    setSceneMsg("");
+    setLocalError("");
+    const parsed = parseSceneCodeInput(d.storyboardText || "", { source: "code2video" });
+    if (!parsed.ok || !parsed.spec) {
+      setSceneIssues(parsed.errors);
+      setLocalError(parsed.errors.map((e) => e.message).slice(0, 3).join("；") || "SceneSpec 解析失败");
+      return;
+    }
+    const res = requestStage3dSceneApply({ scene: parsed.spec, source: "code2video" });
+    setSceneIssues(res.errors);
+    if (!res.ok) { setLocalError(res.errors.map((e) => e.message).slice(0, 3).join("；") || res.message); return; }
+    setSceneMsg((res.applied ? "已应用到 3D 导演台" : res.queued ? "3D 导演台未打开，已排队等待应用" : "已校验（dry_run）") + " · " + summarizeSceneForHuman(parsed.spec));
+  };
+
   const status = d.status || "idle";
   const percent = Math.max(0, Math.min(100, Number(d.percent || 0)));
   const vbad = useVideoBad();
@@ -148,7 +177,7 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
       <div className="body nodrag">
         <textarea
           className="sg-cv-input"
-          placeholder='分镜表 JSON：[{"shot":1,"description":"雨夜","duration":6}]'
+          placeholder='分镜表/CodeVideoSpec JSON，或 SceneSpec v0.1（AI 场景代码）'
           value={d.storyboardText || ""}
           onChange={(e) => updateNodeData(id, { storyboardText: e.target.value })}
           spellCheck={false}
@@ -177,6 +206,27 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
         >
           {busy ? "渲染中…" : "▶ 渲染成片"}
         </button>
+        <div className="sg-cv-row">
+          <button
+            type="button"
+            className="sg-node-mini-btn"
+            onClick={() => void onApplyScene()}
+            title="解析上方 SceneSpec JSON 并应用到 3D 导演台（不执行 JS）"
+          >
+            🧭 应用到 3D 场景
+          </button>
+          <button
+            type="button"
+            className="sg-node-mini-btn"
+            onClick={() => void onLoadStageScene()}
+            title="把当前 3D 导演台场景读取为 SceneSpec JSON"
+          >
+            ↙ 读取 3D 场景
+          </button>
+        </div>
+        {sceneMode ? <div className="sg-cv-empty">识别为 SceneSpec 场景 JSON：先校验再应用；修改后也可读回用于给大模型。</div> : null}
+        {sceneMsg ? <div className="sg-cv-empty">{sceneMsg}</div> : null}
+        {sceneIssues.length ? <div className="sg-cv-error">{sceneIssues.slice(0, 3).map((e) => e.message).join("；")}</div> : null}
         {(status === "running" || status === "queued") && (
           <div className="sg-cv-progress">
             <div className="sg-cv-bar" style={{ width: `${percent}%` }} />

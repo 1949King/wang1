@@ -203,3 +203,9 @@
 - `makeProp` 旧几何已抽到 `stage3dPropFactory.ts`，Stage3D 4590/4653（上限）；以后新增接线先看行数，不要再往 Stage3D 塞大块逻辑。本次有限解冻仅接线，已重锁 121 项。
 - Agent 动作：`stage3dSceneExport` / `stage3dSceneExportPatch`（read/免费）、`stage3dSceneApply`（safe/canvas_write/免费，scene|patch + expectedRevision + dry_run）。`stage3dModelScene` 保留但只追加/清模型库实例，不等同整场景替换。
 - 未做：actor.route 未入 SceneSpec；envEquirect 不替换；真实界面点击验收未做；碰撞仅 warning。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。
+
+## 十八、SceneSpec JSON 代码适配器 + 代码成片节点场景模式（2026-12-18）
+- `vendor/packages/canvas-core/src/sceneCodeAdapter.ts`：JSON-first 适配器（`extractJsonCandidates` / `parseSceneCodeInput` / `looksLikeSceneSpec` / `sceneSpecToCanonicalCode` / `summarizeSceneForHuman`）。只接受 SceneSpec JSON（代码围栏/裸 JSON/说明文字夹带），**不执行 JS**；遇到 JS/TS 代码块只提示。
+- 现有 `codeVideoNode.tsx`（非冻结）已扩展示场景模式：按钮「🧭 应用到 3D 场景」调 `requestStage3dSceneApply({scene: parsed.spec, source:"code2video"})`；按钮「↙ 读取 3D 场景」调 `requestStage3dSceneExport` 写回节点 textarea。不新增 node kind，避免动冻结的 store.ts/nodes.tsx/node-factory/CanvasShell/NodePalette/registerBuiltinNodes。
+- T1.2 任意 Three.js/JS 沙箱仍**未做**，需先定威胁模型并复用 code_video 的 security/render_worker 隔离；不要把当前 JSON 适配器说成安全 JS 沙箱。
+- 验证：新增 `sceneCodeAdapter.test.ts` 7 passed；全量 vitest 970 passed / 85 files；tsc 37=基线；pnpm build 通过；质量棘轮与 size/frozen 守卫均过。
