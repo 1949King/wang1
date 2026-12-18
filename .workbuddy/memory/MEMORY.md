@@ -188,3 +188,10 @@
   ③ 部分暂存（最后手段，且必须带运行期自检；`-U0` 补丁容易错位，优先 `-U3`）。
 - 修复手法（不改工作区）：`git show HEAD:path` → 改文本 → `git hash-object -w --stdin` →
   `git update-index --cacheinfo 100644,<sha>,<path>`。
+
+## 十六、3D 导演台模型库（2026-12-18）
+- 3D 导演台模型库 = `vendor/packages/canvas-core/src/stage3dModelLibrary.tsx`（新文件，不在冻结区）：40 个程序化 Three.js 模型、零外部 GLB/网络；含用户点名的基础矩形 `cube/cuboid/plane/panel/beam/column_square`，目录稳定 id 见 `MODEL_CATALOG`，后端对应 `app/core/ai/stage3d_model_catalog.py::MODEL_CATALOG_ROWS`，**改目录必须两边同步**（`test_stage3d_model_library.py` 校验 id/分类/尺寸/名称）。
+- `Stage3D.tsx` 是冻结区，本次因用户直接要求改 3D 导演台而**有限解冻仅接线**：`StageActor.kind` 增 `"model"` + `modelId?`；`makeProp(kind,color,modelId)` 分派 `makeLibraryModel`；模型随 actors 持久化；模型 scale 0.1–6、人模仍 0.35–2.2；行数顶格 **4653/4653**（基线 4623+30），以后再加逻辑必须先抽新模块/删空行，不能直接塞 Stage3D。改完 `frozen_zone_guard.py --update` 重锁 121 项（漂移仅 Stage3D.tsx）。
+- AI 通道不走冻结 `store.ts`：`stage3dModelLibrary.tsx` 内 `requestStage3dModelScene` + `setStage3dModelHandler` 队列；3D 台未挂载先排队、打开自动消费；`clear:true` 只清 `kind==="model"`，绝不动人模/机位/旧几何体；`pos` 米、`rot` 绕 Y **度**、`scale 0.1–6`、每次 ≤160，未知模型逐条报错。
+- Agent 动作 `stage3dModelScene`（safe/canvas_write/免费）登记在 `agent_action_registry._CANVAS_ACTION_ROWS`；prompt 由 `agent_policy.canvas_tools_prompt_block` 附上紧凑 40 模型目录；`AgentPanel.tsx` case 调 `requestStage3dModelScene`。能力名自动派生 `canvas.stage3d_model_scene`。
+- 模型库只做白模预演/构图，没有碰撞/布尔/GLB 导入；不要把它宣传成完整 Blender。新测试：vitest 13 项 + Python 5 项；全量 vitest 946 passed，tsc 37=基线，canvas build 通过。

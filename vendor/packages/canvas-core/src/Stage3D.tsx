@@ -84,16 +84,18 @@ import { CameraRecorder } from "./cameraRecorder";
 import { disposeObject3D, isWorldVisible, readRenderTargetToDataURL } from "./stage3dGlUtils";
 import { Stage3dCastPanel, useStage3dCast } from "./stage3dCast";
 import { useStage3dLighting } from "./stage3dLighting";
+import { Stage3dModelLibraryPanel, makeLibraryModel, buildModelActor, useStage3dModelLibrary } from "./stage3dModelLibrary";
 import CommandPalette, { isTypingTarget, type CommandItem } from "./CommandPalette";
-
 export type StageActor = {
   id: string;
   name: string;
-  kind: "actor" | "box" | "cylinder" | "sphere" | "half-dome" | "chair" | "table";
+  kind: "actor" | "box" | "cylinder" | "sphere" | "half-dome" | "chair" | "table" | "model";
   color: string;
   position: [number, number, number];
   rotationY: number;
   scale: number;
+  /** 模型库实例 id（kind === "model" 时生效） */
+  modelId?: string;
   /** 体素骨骼关节角（度） */
   pose?: JointPose;
   /** 体型预设（仅 kind==="actor" 时生效） */
@@ -110,7 +112,6 @@ export type StageActor = {
     progress?: number;
   };
 };
-
 export type StageCamera = {
   id: string;
   name: string;
@@ -124,9 +125,7 @@ export type StageCamera = {
   /** 路径播放时长（毫秒） */
   pathDuration?: number;
 };
-
 export type AspectId = "auto" | "21:9" | "16:9" | "4:3" | "1:1" | "3:4" | "9:16";
-
 type ScenePersist = {
   actors: StageActor[];
   cameras: StageCamera[];
@@ -142,11 +141,9 @@ type ScenePersist = {
   /** 全景图环境贴图 base64（equirectangular） */
   envEquirect?: string | null;
 };
-
 const STAGE_KEY = "shiguang-canvas:stage3d:v5";
 const DRAG_THRESHOLD_PX = 6;
 const GRID = 0.5;
-
 const BONE_CN: Record<string, string> = {
   abdomen: "腰腹",
   spine: "胸",
@@ -164,7 +161,6 @@ const BONE_CN: Record<string, string> = {
   rKnee: "右膝",
   rAnkle: "右脚",
 };
-
 function isFrontMarkerHit(obj: THREE.Object3D): boolean {
   let p: THREE.Object3D | null = obj;
   while (p) {
@@ -173,7 +169,6 @@ function isFrontMarkerHit(obj: THREE.Object3D): boolean {
   }
   return false;
 }
-
 type Props = {
   onCapture: (dataUrl: string, meta: {
     cameraName: string;
@@ -221,14 +216,11 @@ type Props = {
   ) => void;
   onStatus: (msg: string) => void;
 };
-
 function uid(p: string) {
   return `${p}_${Math.random().toString(36).slice(2, 8)}`;
 }
-
 /** 光源预设 */
 export type LightPreset = "studio-soft" | "hard" | "golden-hour" | "neutral";
-
 const LIGHT_PRESETS: Record<LightPreset, {
   label: string;
   bg: string;
@@ -285,10 +277,8 @@ const LIGHT_PRESETS: Record<LightPreset, {
     dirPos: [4, 8, 3],
   },
 };
-
 /** 地面纹理预设（Canvas 程序化生成） */
 export type GroundPreset = "studio-dark" | "concrete" | "wood" | "grass";
-
 function makeGroundTexture(preset: GroundPreset): THREE.CanvasTexture | null {
   if (preset === "studio-dark") return null;
   const size = 256;
@@ -296,7 +286,6 @@ function makeGroundTexture(preset: GroundPreset): THREE.CanvasTexture | null {
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext("2d")!;
-
   if (preset === "concrete") {
     ctx.fillStyle = "#5a5a5a";
     ctx.fillRect(0, 0, size, size);
@@ -416,10 +405,11 @@ function actorPose(a: StageActor): JointPose {
   return a.pose ? mergePose(defaultPose(), a.pose) : defaultPose();
 }
 
-function makeProp(kind: StageActor["kind"], color: string): THREE.Object3D {
+function makeProp(kind: StageActor["kind"], color: string, modelId?: string): THREE.Object3D {
   if (kind === "actor") {
     return makeRiggedHumanoid(color, defaultPose());
   }
+  if (kind === "model") return makeLibraryModel(modelId, color);
   const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
   if (kind === "box") {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.6), mat);
@@ -763,7 +753,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
     { id: "chibi", label: "儿童", scale: 0.58, color: "#14b8a6", variant: "child", hairStyle: "round" },
   ];
 
-  const [railTab, setRailTab] = useState<"frame" | "actor" | "camera" | "shot" | "image">("actor");
+  const [railTab, setRailTab] = useState<"frame" | "actor" | "camera" | "shot" | "image" | "model">("actor");
   /** 角色面板四子标签页（属性/姿势/动作/路线） */
   const [actorTab, setActorTab] = useState<"attr" | "pose" | "motion" | "route">("pose");
   const motionFileRef = useRef<HTMLInputElement | null>(null);
@@ -1501,7 +1491,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
           obj =
             a.kind === "actor"
               ? makeRiggedHumanoid(a.color, actorPose(a), a.variant || "male_std", a.hairStyle || "none")
-              : makeProp(a.kind, a.color);
+              : makeProp(a.kind, a.color, a.modelId);
           obj.userData.id = a.id;
           api.scene.add(obj);
           api.objects.set(a.id, obj);
@@ -1521,7 +1511,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         }
         obj.position.set(a.position[0], a.position[1], a.position[2]);
         obj.rotation.y = a.rotationY;
-        const safeScale = Math.min(2.2, Math.max(0.35, Number.isFinite(a.scale) ? a.scale : 1));
+        const safeScale = a.kind === "model" ? Math.min(6, Math.max(0.1, Number.isFinite(a.scale) ? a.scale : 1)) : Math.min(2.2, Math.max(0.35, Number.isFinite(a.scale) ? a.scale : 1));
         obj.scale.setScalar(safeScale);
       }
       if (spawned) highlightSigRef.current = "";
@@ -2155,6 +2145,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
 
   // 缺口①「角色库 → 3D 导演台」消费端。必须放在 pushUndo 之后（它是 const，放前面会 TDZ）。
   useStage3dCast({ actors, setActors, setSelectedId, setSceneMode, onStatus, pushUndo });
+  useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo });
 
   // 24 位灯位 → 3D 灯光消费端（2026-10-12）。与上一行同族通道；只在 seq 变化时应用，
   // 故首次 render 的 apiRef.current=null 无害（用户点灯位时场景必已初始化）。
@@ -2189,6 +2180,14 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         hairStyle: kind === "actor" ? "none" : undefined,
       },
     ]);
+  };
+
+  const addLibraryModel = (modelId: string) => {
+    const actor = buildModelActor(modelId, actorsRef.current.length);
+    pushUndo();
+    setActors((prev) => [...prev, actor]);
+    setSelectedId(actor.id);
+    onStatus(`已加入「${actor.name}」· 可移动 / 旋转 / 缩放`);
   };
 
   const duplicateSelectedActor = () => {
@@ -3857,12 +3856,14 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         <button type="button" className={railTab === "camera" ? "on" : ""} title="机位" onClick={() => setRailTab("camera")}>📹</button>
         <button type="button" className={railTab === "shot" ? "on" : ""} title="工具" onClick={() => setRailTab("shot")}>🎬</button>
         <button type="button" className={railTab === "image" ? "on" : ""} title="识图" onClick={() => { setRailTab("image"); setImportOpen(true); }}>🖼</button>
+        <button type="button" className={railTab === "model" ? "on" : ""} title="模型库" onClick={() => setRailTab("model")}>🧱</button>
         <div className="spacer" />
         <button type="button" title="指令与快捷键 Ctrl+K" onClick={() => setCmdOpen(true)}>?</button>
       </nav>
 
       <aside className="stage3d-panel">
         <div className="stage3d-title">3D 导演台</div>
+        {railTab === "model" ? <Stage3dModelLibraryPanel onAdd={addLibraryModel} /> : null}
         {railTab === "frame" ? (
           <>
             <div className="section-title">选择画幅比例</div>

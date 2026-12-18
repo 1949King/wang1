@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Dict, FrozenSet, Optional, Tuple
 
 from app.core.agent_action_registry import canvas_action_effect_paid
+from app.core.ai.stage3d_model_catalog import model_catalog_prompt_block
 
 # 会话模式（新对话默认 B）
 MODE_PLAN = "plan"
@@ -291,9 +292,10 @@ def canvas_tools_prompt_block(mode: Optional[str] = None) -> str:
         '{"canvas_tools":[{"action":"addNode","params":{"kind":"shot","title":"镜头"}}]}。'
         "允许 action：queryNodes,selectNode,addNode,updateNode,connectNodes,deleteNode,"
         "duplicateNode,groupNodes,runGenerate,undo,redo,setNodeImage,importImage,"
-        "breakdown,fillStoryboardCell,stage3dTextPlan,dubOrchestrate,applyBlueprint。"
+        "breakdown,fillStoryboardCell,stage3dTextPlan,stage3dModelScene,dubOrchestrate,applyBlueprint。"
         "收到剧本文本并需要拆解为分镜时，必须用 breakdown 并携带剧本："
         '{"action":"breakdown","params":{"script":"完整剧本文本"}}。'
+        "要用内置模型库搭 3D 场景/摆家具/搭房间/白模预演（省视频生成 token）时用 stage3dModelScene，携带 items（模型目录见下）。"
         "要把一段自然语言/文字变成 3D 导演台机位（粗模摆位）时用 stage3dTextPlan，携带文本："
         '{"action":"stage3dTextPlan","params":{"text":"要摆成几个镜头的那段文字"}}。'
         "要给剧本做多角色配音（逐句按角色选音色 → 合成配音 → 时长反推镜头 → 配音轨落时间线）时用 dubOrchestrate，"
@@ -303,4 +305,5 @@ def canvas_tools_prompt_block(mode: Optional[str] = None) -> str:
         "不要只发一两条 addNode**（蓝图格式与节点目录见 [工作流蓝图] 段）。"
         "说明与 JSON 同批输出：先写一句中文说明，紧接着给出 JSON，不要停在「等您确认」。\n"
         "不要编造未列出的 action。\n"
+        + model_catalog_prompt_block()
     )

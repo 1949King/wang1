@@ -49,6 +49,7 @@ import {
   formatDubPlanForConfirm,
   summarizeDubExecute,
 } from "./dubOrchestration";
+import { requestStage3dModelScene } from "./stage3dModelLibrary";
 
 type Attach = {
   id: string;
@@ -714,6 +715,16 @@ export default function AgentPanel({
           }
           useCanvasStore.getState().applyStage3dCameraPlan(plan.cameras);
           push("system", `✅ 已生成 ${plan.cameras.length} 个机位并应用到 3D 导演台（可在 3D 台内微调/录制白模参考视频）`);
+          break;
+        }
+        case "stage3dModelScene": {
+          const rawItems = Array.isArray(params.items) ? params.items : Array.isArray(params.models) ? params.models : [];
+          if (!rawItems.length) throw new Error("stage3dModelScene 缺少 items（模型库场景规格）");
+          const res = requestStage3dModelScene(rawItems, { clear: Boolean(params.clear) });
+          if (!res.ok) throw new Error(res.message || "模型库场景规格无效");
+          push("system", res.queued
+            ? `🧱 ${res.message}（${res.count} 个模型）`
+            : `🧱 已向 3D 导演台摆放 ${res.count} 个模型${res.errors.length ? `（跳过 ${res.errors.length} 项：${res.errors.slice(0, 3).join("；")}）` : ""}`);
           break;
         }
         case "dubOrchestrate": {
