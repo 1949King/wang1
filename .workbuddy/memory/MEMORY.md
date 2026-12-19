@@ -202,7 +202,8 @@
 - `Stage3D` 接线走 `useStage3dSceneIO`（保存基线快照、apply 时 pushUndo+写 setters）；`staleProp` 判定必须包含 `userData.kind/modelId/dimsKey/color`，否则 patch 改尺寸/改色/换模型不会重建 Three 对象。
 - `makeProp` 旧几何已抽到 `stage3dPropFactory.ts`，Stage3D 4590/4653（上限）；以后新增接线先看行数，不要再往 Stage3D 塞大块逻辑。本次有限解冻仅接线，已重锁 121 项。
 - Agent 动作：`stage3dSceneExport` / `stage3dSceneExportPatch`（read/免费）、`stage3dSceneApply`（safe/canvas_write/免费，scene|patch + expectedRevision + dry_run）。`stage3dModelScene` 保留但只追加/清模型库实例，不等同整场景替换。
-- 未做：actor.route 未入 SceneSpec；envEquirect 不替换；真实界面点击验收未做；碰撞仅 warning。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。
+- 未做：actor.route 未入 SceneSpec；envEquirect 不替换；碰撞仅 warning。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。
+- 真实界面点击验收（2026-12-19 通过）：`app/temp/_ui_verify_6_inproc.py` 单进程（线程静态服务指向 `vendor/shiguang-canvas/dist` + Playwright 无头），25 项全 PASS、EXIT=0；截图 `app/temp/_ui_3d_{initial,library,applied,swapped,final}.png`。**验收必踩三坑**：① 首屏 `ComplianceGate`（`.sg-cg-mask`）挡点击 → 先滚 `.sg-cg-body` 到底再点 `.sg-cg-foot button.primary`；② 模型库标题被 CSS `text-transform: uppercase` 成 `BLENDER`，断言别写 `Blender`；③ 应用场景后等 ~1s 再截图（rAF 同步前拍到旧材质，会误判 color 未生效）。console `ERR_CONNECTION_REFUSED` 是独立验证未起 18765 桥，不算失败。detached 子进程/后台任务会被会话沙箱与会话重启杀掉 → 静态服务必须内嵌单进程。
 
 ## 十八、SceneSpec JSON 代码适配器 + 代码成片节点场景模式（2026-12-18）
 - `vendor/packages/canvas-core/src/sceneCodeAdapter.ts`：JSON-first 适配器（`extractJsonCandidates` / `parseSceneCodeInput` / `looksLikeSceneSpec` / `sceneSpecToCanonicalCode` / `summarizeSceneForHuman`）。只接受 SceneSpec JSON（代码围栏/裸 JSON/说明文字夹带），**不执行 JS**；遇到 JS/TS 代码块只提示。
