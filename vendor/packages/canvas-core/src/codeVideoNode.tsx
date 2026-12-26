@@ -14,8 +14,8 @@ import { useCanvasStore } from "./store";
 import "./codeVideoNode.css";
 import { useVideoBad, VideoUnplayable } from "./videoUnplayable";
 import { fetchPrefs, sendBlobToEditor } from "./bridge";
-import { looksLikeSceneSpec, parseSceneCodeInput, summarizeSceneForHuman } from "./sceneCodeAdapter";
-import { requestStage3dSceneApply, requestStage3dSceneExport } from "./stage3dSceneIO";
+import { looksLikeScenePatch, looksLikeSceneSpec, parseSceneCodeInput, parseScenePatchInput, summarizeSceneForHuman } from "./sceneCodeAdapter";
+import { requestStage3dSceneApply, requestStage3dSceneExport, requestStage3dScenePatch, requestStage3dScenePreview } from "./stage3dSceneIO";
 import type { ValidationIssue } from "./sceneSpec";
 import {
   getCodeVideoJob,
@@ -139,7 +139,9 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
 
   const [sceneMsg, setSceneMsg] = useState("");
   const [sceneIssues, setSceneIssues] = useState<ValidationIssue[]>([]);
-  const sceneMode = looksLikeSceneSpec(d.storyboardText || "");
+  const [previewUrl, setPreviewUrl] = useState("");
+  const patchMode = looksLikeScenePatch(d.storyboardText || "");
+  const sceneMode = !patchMode && looksLikeSceneSpec(d.storyboardText || "");
   const onLoadStageScene = () => {
     setSceneIssues([]);
     const res = requestStage3dSceneExport();
@@ -148,10 +150,47 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
     setLocalError("");
     setSceneMsg("已读取 3D 场景 v" + res.scene.meta.revision + "（" + res.scene.entities.length + " 实体）；可复制给大模型修改");
   };
+  const onExportPatch = () => {
+    setSceneIssues([]);
+    const res = requestStage3dScenePatch();
+    if (!res.ok || !res.patch) { setSceneMsg(res.message); setLocalError(res.message); return; }
+    updateNodeData(id, { storyboardText: JSON.stringify(res.patch, null, 2) });
+    setLocalError("");
+    setSceneMsg(res.patch.ops.length
+      ? `已导出增量 patch（${res.patch.ops.length} 项变更，基线 v${res.patch.baseRevision}）；可交给大模型只改差异`
+      : "相对上次导入/应用基线无变化");
+  };
+  const onPreviewScene = () => {
+    setSceneMsg("");
+    setLocalError("");
+    const res = requestStage3dScenePreview(320);
+    if (!res.ok || !res.dataUrl) {
+      setLocalError(res.errors.map((e) => e.message).slice(0, 3).join("；") || res.message);
+      setSceneMsg(res.message);
+      return;
+    }
+    setPreviewUrl(res.dataUrl);
+    setSceneMsg("已抓取当前 3D 画面预览帧（只读，不改场景）");
+  };
+
   const onApplyScene = () => {
     setSceneMsg("");
     setLocalError("");
-    const parsed = parseSceneCodeInput(d.storyboardText || "", { source: "code2video" });
+    const text = d.storyboardText || "";
+    if (looksLikeScenePatch(text)) {
+      const parsed = parseScenePatchInput(text);
+      if (!parsed.ok || !parsed.patch) {
+        setSceneIssues(parsed.errors);
+        setLocalError(parsed.errors.map((e) => e.message).slice(0, 3).join("；") || "patch 解析失败");
+        return;
+      }
+      const res = requestStage3dSceneApply({ patch: parsed.patch, source: "code2video" });
+      setSceneIssues(res.errors);
+      if (!res.ok) { setLocalError(res.errors.map((e) => e.message).slice(0, 3).join("；") || res.message); return; }
+      setSceneMsg((res.applied ? "增量 patch 已应用到 3D 导演台" : res.queued ? "3D 导演台未打开，patch 已排队等待应用" : "patch 已校验（dry_run）") + ` · ${parsed.patch.ops.length} 项变更`);
+      return;
+    }
+    const parsed = parseSceneCodeInput(text, { source: "code2video" });
     if (!parsed.ok || !parsed.spec) {
       setSceneIssues(parsed.errors);
       setLocalError(parsed.errors.map((e) => e.message).slice(0, 3).join("；") || "SceneSpec 解析失败");
@@ -211,7 +250,7 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
             type="button"
             className="sg-node-mini-btn"
             onClick={() => void onApplyScene()}
-            title="解析上方 SceneSpec JSON 并应用到 3D 导演台（不执行 JS）"
+            title="解析上方 SceneSpec / patch JSON 并应用到 3D 导演台（不执行 JS）"
           >
             🧭 应用到 3D 场景
           </button>
@@ -224,6 +263,26 @@ export const CodeVideoNode = memo(function CodeVideoNode({ id, data, selected }:
             ↙ 读取 3D 场景
           </button>
         </div>
+        <div className="sg-cv-row">
+          <button
+            type="button"
+            className="sg-node-mini-btn"
+            onClick={() => void onExportPatch()}
+            title="导出相对上次导入/应用基线的增量 patch，避免整份场景重发"
+          >
+            ⤴ 导出增量 patch
+          </button>
+          <button
+            type="button"
+            className="sg-node-mini-btn"
+            onClick={() => void onPreviewScene()}
+            title="抓取当前 3D 导演台画面作为预览帧（只读，不改场景）"
+          >
+            🖼 预览 3D 画面
+          </button>
+        </div>
+        {previewUrl ? <img className="sg-cv-preview" src={previewUrl} alt="3D 场景预览帧" /> : null}
+        {patchMode ? <div className="sg-cv-empty">识别为增量 patch：只改差异，应用失败整包不落地。</div> : null}
         {sceneMode ? <div className="sg-cv-empty">识别为 SceneSpec 场景 JSON：先校验再应用；修改后也可读回用于给大模型。</div> : null}
         {sceneMsg ? <div className="sg-cv-empty">{sceneMsg}</div> : null}
         {sceneIssues.length ? <div className="sg-cv-error">{sceneIssues.slice(0, 3).map((e) => e.message).join("；")}</div> : null}

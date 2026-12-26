@@ -158,19 +158,28 @@ describe("formatPlanForConfirm", () => {
 });
 
 describe("resultToNodePatches", () => {
-  it("done/cached → success；failed → failed+原因", () => {
+  it("把实际产物和错误写回，不覆盖旧产物来伪造成功", () => {
     const patches = resultToNodePatches({
       ok: true,
       executed: [
-        { node_id: "a", status: "done" },
-        { node_id: "b", status: "cached" },
-        { node_id: "c", status: "failed", reason: "显存不足" },
+        { node_id: "a", kind: "shot", status: "done", output: { image_url: "", image_data_url: "data:image/png;base64,aA==" } },
+        { node_id: "b", kind: "video", status: "cached" },
+        { node_id: "c", status: "failed", error: "显存不足" },
+        { node_id: "d", kind: "audio", status: "done", output: { audio_url: "/inbox_file/d.wav" } },
+        { node_id: "e", kind: "text", status: "done", output: { text: "人物走上楼" } },
+        { node_id: "f", kind: "image", status: "done", output: { image_url: " " } },
+        { node_id: "g", kind: "image", status: "cached", output: { images: [null, "/inbox_file/g.png"] } },
       ],
+      outputs: { b: { video_url: "/inbox_file/b.mp4" } },
     } as any);
     expect(patches).toEqual([
-      { id: "a", patch: { status: "success" } },
-      { id: "b", patch: { status: "success" } },
+      { id: "a", patch: { status: "success", errorMessage: "", imageUrl: "data:image/png;base64,aA==" } },
+      { id: "b", patch: { status: "success", errorMessage: "", videoUrl: "/inbox_file/b.mp4" } },
       { id: "c", patch: { status: "failed", errorMessage: "显存不足" } },
+      { id: "d", patch: { status: "success", errorMessage: "", audioUrl: "/inbox_file/d.wav" } },
+      { id: "e", patch: { status: "success", errorMessage: "", content: "人物走上楼" } },
+      { id: "f", patch: { status: "failed", errorMessage: "执行返回成功，但没有可回写的产物" } },
+      { id: "g", patch: { status: "success", errorMessage: "", imageUrl: "/inbox_file/g.png" } },
     ]);
   });
 });
@@ -223,7 +232,7 @@ describe("runGraphWithConfirm 编排", () => {
         status: 200,
         json: async () =>
           b.dry_run === false
-            ? { ...RESULT, dry_run: false, executed: [{ node_id: "a", status: "done" }], counters: { total: 1, planned: 1, skipped: 0, done: 1, cached: 0, failed: 0 } }
+            ? { ...RESULT, dry_run: false, executed: [{ node_id: "a", status: "done", output: { image_url: "/inbox_file/a.png" } }], counters: { total: 1, planned: 1, skipped: 0, done: 1, cached: 0, failed: 0 } }
             : RESULT,
       };
     });
@@ -231,10 +240,24 @@ describe("runGraphWithConfirm 编排", () => {
     expect(calls.length).toBe(2);
     expect(calls[0].dry_run).toBeUndefined();     // 第一次：只出计划
     expect(calls[1].dry_run).toBe(false);         // 第二次：显式执行
-    expect(h.onNodePatch).toHaveBeenCalledWith("a", { status: "success" });
+    expect(h.onNodePatch).toHaveBeenCalledWith("a", { status: "success", imageUrl: "/inbox_file/a.png", errorMessage: "" });
     expect(h.onBusy).toHaveBeenCalledWith(true);
     expect(h.onBusy).toHaveBeenLastCalledWith(false);
     expect(r.ok).toBe(true);
+  });
+
+  it("空产物返回失败，不能在图运行摘要中继续算成功", async () => {
+    const h = hooks();
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce({ json: async () => RESULT })
+      .mockResolvedValueOnce({ json: async () => ({ ...RESULT, executed: [{ node_id: "a", status: "done" }] }) }));
+    try {
+      expect(await runGraphWithConfirm(h)).toEqual({ ok: false, message: expect.stringContaining("1 个节点没有可回写的产物") });
+      expect(h.onNodePatch).toHaveBeenCalledWith("a", { status: "failed", errorMessage: expect.stringContaining("没有可回写") });
+      expect(h.onBusy).toHaveBeenLastCalledWith(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("执行异常也把 busy 复位（finally）", async () => {

@@ -31,12 +31,13 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 
 from .base_module import BaseModule
+from .extensions_async_mixin import ExtensionsAsyncMixin
 from .mcp_preset_autoconnect import auto_connect_blender_preset
 
 logger = logging.getLogger("AI短剧编辑器.extensions")
 
 
-class ExtensionsModule(BaseModule):
+class ExtensionsModule(BaseModule, ExtensionsAsyncMixin):
     """
     拓展中心模块
 
@@ -101,6 +102,8 @@ class ExtensionsModule(BaseModule):
     _skill_progress_signal = Signal(int, str)
     _skill_finished_signal = Signal(bool, str)
     _blender_download_signal = Signal(bool, str)
+    _mcp_connect_signal = Signal(dict)
+    _store_fetch_signal = Signal()
 
     def _setup_ui(self):
         """设置主界面"""
@@ -183,7 +186,18 @@ class ExtensionsModule(BaseModule):
         try:
             from .plugin_store import PluginStore
             self._store = PluginStore()
-            self._store.fetch_store_items()
+            if not getattr(self, "_store_fetch_connected", False):
+                self._store_fetch_signal.connect(self._on_store_fetched)
+                self._store_fetch_connected = True
+
+            def _fetch_store():
+                try:
+                    self._store.fetch_store_items()
+                except Exception as fetch_error:
+                    logger.warning(f"PluginStore 拉取失败: {fetch_error}")
+                self._store_fetch_signal.emit()
+
+            threading.Thread(target=_fetch_store, daemon=True, name="store-fetch").start()
         except Exception as e:
             logger.warning(f"PluginStore 初始化失败: {e}")
 
@@ -2055,6 +2069,9 @@ class ExtensionsModule(BaseModule):
         if not self._mcp_client:
             QMessageBox.warning(self, "警告", "MCP 客户端未初始化")
             return
+        if not getattr(self, "_mcp_connect_handler_ready", False):
+            self._mcp_connect_signal.connect(self._on_mcp_connect_finished)
+            self._mcp_connect_handler_ready = True
 
         config = {
             "type": "stdio",
@@ -2076,26 +2093,14 @@ class ExtensionsModule(BaseModule):
             if success:
                 # 获取工具列表
                 tools = self._mcp_client.list_tools()
-                mcp_info = {
-                    "name": config["name"],
-                    "state": "已连接",
-                    "tools": tools,
-                    "config": config,
-                }
-                self._connected_mcps.append(mcp_info)
-
-                # 更新 UI
-                self._update_connected_mcp_list()
-                self._show_mcp_tools(mcp_info)
-                self._set_status(f"已连接: {config['name']} ({len(tools)} 个工具)")
+                self._mcp_connect_signal.emit({
+                    "success": True, "config": config, "tools": tools, "auto": bool(preset.get("_auto")),
+                })
             else:
                 error = self._mcp_client.last_error or "未知错误"
-                self._set_status(f"连接失败: {error}")
-                # ★ 自动连接（Blender 默认配置）失败时不弹窗打断——只在状态栏如实说；
-                #   用户手动点击连接才弹详细错误。
-                if not preset.get("_auto"):
-                    from PySide6.QtWidgets import QMessageBox as QMB
-                    QMB.warning(self, "连接失败", f"无法连接到「{config['name']}」:\n{error}")
+                self._mcp_connect_signal.emit({
+                    "success": False, "config": config, "error": error, "auto": bool(preset.get("_auto")),
+                })
 
         thread = threading.Thread(target=do_connect, daemon=True)
         thread.start()
@@ -2215,10 +2220,3 @@ class ExtensionsModule(BaseModule):
         """更新状态显示"""
         if hasattr(self, '_status_label'):
             self._status_label.setText(message)
-
-    def _unload(self):
-        """模块卸载时清理"""
-        # 断开所有 MCP 连接
-        if self._mcp_client:
-            self._mcp_client.disconnect()
-        self._connected_mcps.clear()

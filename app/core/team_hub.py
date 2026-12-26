@@ -43,6 +43,7 @@ import os
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -291,12 +292,17 @@ class Hub:
         self._init_db()
 
     # ── 初始化 ──────────────────────────────────────────
-    def _conn(self) -> sqlite3.Connection:
+    @contextmanager
+    def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:
@@ -460,6 +466,24 @@ class Hub:
                 "INSERT INTO member (id, name, role, token_hash, created_at, last_seen)"
                 " VALUES (?,?,?,?,?,?)",
                 (mid, clean, str(role or "editor")[:32], _token_hash(token), now, now),
+            )
+        return {"member_id": mid, "name": clean, "role": role, "token": token}
+
+    def register_member_with_first_owner(self, name: str, member_id: str = "") -> Dict[str, Any]:
+        """原子判断首个成员并注册：空库第一个人才是 owner，其余为 viewer。"""
+        clean = str(name or "").strip()[:MAX_NAME]
+        if not clean:
+            raise TeamError("bad_name", "成员名不能为空")
+        token = secrets.token_urlsafe(32)
+        mid = str(member_id or "").strip() or ("m_" + secrets.token_hex(8))
+        with self._lock, self._conn() as conn:
+            count = int(conn.execute("SELECT COUNT(*) AS n FROM member").fetchone()["n"])
+            role = OWNER_ROLE if count == 0 else VIEWER_ROLE
+            now = _now()
+            conn.execute(
+                "INSERT INTO member (id, name, role, token_hash, created_at, last_seen)"
+                " VALUES (?,?,?,?,?,?)",
+                (mid, clean, role, _token_hash(token), now, now),
             )
         return {"member_id": mid, "name": clean, "role": role, "token": token}
 

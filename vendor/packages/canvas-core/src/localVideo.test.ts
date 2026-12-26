@@ -191,6 +191,82 @@ describe("generateVideoLocalViaHost：本地图生视频", () => {
   });
 });
 
+describe("generateVideoLocalViaHost：本地视频异步任务", () => {
+  it("本地取消后不提交云端生成", async () => {
+    const request = vi.fn(async (url: string) => {
+      if (url.includes("/host/execution-plan")) return jsonRes({ ok: true, plan: { chain: ["local", "cloud"] } });
+      if (url.includes("/host/local-video-generate")) return jsonRes({ ok: true, job: { job_id: "local-2" } });
+      if (url.includes("/host/generation/status")) return jsonRes({ ok: true, job: { status: "cancelled" } });
+      throw new Error(`unexpected URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", request);
+    const result = await generateVideoUnified({
+      parsed: { channel_id: "auto", model: "" },
+      prompt: "test", referenceImage: "data:image/png;base64,AAAA", duration: 2,
+      quality: "standard", cloudFallback: { channel_id: "cloud", model: "demo" },
+    });
+    expect(result).toMatchObject({ ok: false, message: "已取消", chain_tried: ["local"] });
+    expect(request.mock.calls.map(([url]) => url)).not.toEqual(expect.arrayContaining([expect.stringContaining("/host/generation/submit")]));
+  });
+
+  it("提交 async:true，轮询至 done 后从 result 取回 video_url/video_path/frames", async () => {
+    const urls: string[] = [];
+    let submitted: any = null;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: any) => {
+      urls.push(url);
+      if (url.includes("/host/local-video-generate")) {
+        submitted = JSON.parse(init.body);
+        return jsonRes({ ok: true, job: { job_id: "local-1", status: "queued" } });
+      }
+      if (url.includes("/host/generation/status")) {
+        return jsonRes({
+          ok: true,
+          job: {
+            job_id: "local-1",
+            status: "done",
+            progress: 100,
+            result: {
+              video_path: "短剧AI剪辑输出/local-1.mp4",
+              video_url: "/inbox_file/local-1.mp4",
+              frames: 16,
+            },
+          },
+        });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }));
+
+    const progress: string[] = [];
+    const r = await generateVideoLocalViaHost({
+      image: "data:image/png;base64,AAAA",
+      prompt: "test",
+      seconds: 2,
+      onProgress: (job) => progress.push(job.status),
+    });
+
+    expect(submitted.async).toBe(true);
+    expect(urls[0]).toContain("/host/local-video-generate");
+    expect(urls[1]).toContain("/host/generation/status");
+    expect(r.ok).toBe(true);
+    expect(r.video_url).toBe("/inbox_file/local-1.mp4");
+    expect(r.video_path).toContain("local-1.mp4");
+    expect(r.frames).toBe(16);
+    expect(progress).toContain("done");
+  });
+
+  it("任务取消落 ok=false / message=已取消（不伪装成功）", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/host/local-video-generate")) {
+        return jsonRes({ ok: true, job: { job_id: "local-2", status: "queued" } });
+      }
+      return jsonRes({ ok: true, job: { job_id: "local-2", status: "cancelled" } });
+    }));
+    const r = await generateVideoLocalViaHost({ image: "data:image/png;base64,AAAA" });
+    expect(r.ok).toBe(false);
+    expect(r.message).toBe("已取消");
+  });
+});
+
 // ───────── 2026-11-01 修：本地视频丢提示词 / 尾帧全链路丢弃 ─────────
 // 用户实测反馈：「要么提示没有给出首尾帧图片，要么提示没有给出提示词」。
 // 真因不在用户：① generateVideoLocalViaHost 签名里根本没有 prompt ⇒ 后端

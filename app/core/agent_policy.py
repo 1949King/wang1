@@ -299,7 +299,8 @@ def canvas_tools_prompt_block(mode: Optional[str] = None) -> str:
         "要改造/续写已有 3D 场景（改位置、加删实体、改机位）时：先用 stage3dSceneExport 读取 SceneSpec v0.1 JSON；"
         '只改需要动的实体/机位，再用 stage3dSceneApply 提交整份 scene 或 patch。patch 示例：'
         '{"schemaVersion":"0.1","baseRevision":3,"ops":[{"op":"update_entity","id":"m_xxx","changes":{"position":[1,0,0]}}]}；'
-        "expectedRevision 传当前 revision 防并发覆盖；可先 dry_run:true 预检。只想看人工改动 diff 用 stage3dSceneExportPatch。"
+        "expectedRevision 传当前 revision 防并发覆盖；可先 dry_run:true 预检。只想加/改实体、不想删除未提到的实体时传 mode:\"merge\"；只想看人工改动 diff 用 stage3dSceneExportPatch。"
+        "Agent 应用是严格模式：角色库为空时含 character:<id> 的场景会被拒绝，先 export 确认可用角色。"
         "SceneSpec 实体 assetId 用 model:<模型id>（如 model:wall）、humanoid:<variant>:<hairStyle>、prop:<legacy>；先 export 再改，严禁编造未导出的 id。"
         "要把一段自然语言/文字变成 3D 导演台机位（粗模摆位）时用 stage3dTextPlan，携带文本："
         '{"action":"stage3dTextPlan","params":{"text":"要摆成几个镜头的那段文字"}}。'

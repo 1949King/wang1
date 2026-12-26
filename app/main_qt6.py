@@ -27,6 +27,12 @@ AI短剧编辑器 - Qt6 主程序入口
 
 import os
 
+# 用户目录不可写时（受控文件夹/只读配置）在导入任何业务模块前切换到可写回退，
+# 避免 AI 画布等模块在构造期创建 ~/.video_editor_cache 时直接加载失败。
+from app.core.app_user_dirs import ensure_writable_user_dirs
+
+ensure_writable_user_dirs()
+
 # V4.43.6 — QtWebEngine（内置 Chromium）在本机起不来会导致「画布白屏」：
 # 症状 = 进画布只有壳 + 日志 `canvas page loadFinished FAIL`
 #        （前端提示「画布页面加载完成（遭遇 断网）」）。

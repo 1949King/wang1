@@ -32,9 +32,17 @@ export const SCENE_LIMITS = {
   actorScaleMin: 0.35,
   actorScaleMax: 2.2,
   maxCameras: 40,
+  maxRoutePoints: 64,
 } as const;
 
 export type SceneEntityKind = "model" | "actor" | "prop";
+export type SceneRoute = {
+  points: Vec3[];
+  shape: "smooth" | "polyline";
+  speed: "uniform" | "soft" | "custom";
+  /** 默认 true（Stage3D 历史行为）；false 时到终点停住 */
+  loop?: boolean;
+};
 export type SceneEntity = {
   id: string;
   assetId: string;
@@ -52,6 +60,8 @@ export type SceneEntity = {
   variant?: string;
   hairStyle?: string;
   pose?: Record<string, number>;
+  /** 角色移动路线（仅 kind=actor） */
+  route?: SceneRoute;
 };
 
 export type SceneCameraPathPoint = { pos: Vec3; look: Vec3 };
@@ -72,6 +82,8 @@ export type SceneStageSettings = {
   activeCameraId: string | null;
   lightPreset?: string;
   groundPreset?: string;
+  /** 全景图环境贴图：仅 data:image/* 光栅、blob: 或 /assets/ 本地路径 */
+  envEquirect?: string;
 };
 
 export type SceneSpec = {
@@ -224,6 +236,66 @@ function defaultColor(kind: SceneEntityKind, spec: { modelId?: string; propKind?
   return FALLBACK_COLOR;
 }
 
+/** 角色路线：只保留有效点，坏点逐条 warning；0 个有效点 ⇒ 丢弃整条路线 */
+function normalizeRoute(raw: unknown, path: string, warnings: ValidationIssue[]): SceneRoute | null {
+  if (!isObj(raw)) {
+    warnings.push(issue("INVALID_ROUTE", path, "route 必须是对象，已忽略"));
+    return null;
+  }
+  const rawPoints = Array.isArray(raw.points) ? raw.points : [];
+  if (rawPoints.length > SCENE_LIMITS.maxRoutePoints) {
+    warnings.push(issue("ROUTE_TOO_MANY_POINTS", `${path}.points`, `路线点超过 ${SCENE_LIMITS.maxRoutePoints}，只保留前 ${SCENE_LIMITS.maxRoutePoints} 个`));
+  }
+  const points: Vec3[] = [];
+  for (let i = 0; i < rawPoints.length && i < SCENE_LIMITS.maxRoutePoints; i++) {
+    const p = rawPoints[i];
+    const v = Array.isArray(p)
+      ? readVec3(p, `${path}.points[${i}]`, warnings, null)
+      : isObj(p)
+        ? readVec3(p.pos ?? p.position, `${path}.points[${i}]`, warnings, null)
+        : null;
+    if (!v) {
+      warnings.push(issue("INVALID_ROUTE_POINT", `${path}.points[${i}]`, "路线点无效，已忽略"));
+      continue;
+    }
+    if (Math.abs(v[0]) > SCENE_LIMITS.posXZ || Math.abs(v[2]) > SCENE_LIMITS.posXZ || v[1] < SCENE_LIMITS.posYMin || v[1] > SCENE_LIMITS.posYMax) {
+      warnings.push(issue("ROUTE_POINT_OUT_OF_RANGE", `${path}.points[${i}]`, "路线点超出允许范围，已忽略"));
+      continue;
+    }
+    points.push([Math.round(v[0] * 1e6) / 1e6, Math.round(v[1] * 1e6) / 1e6, Math.round(v[2] * 1e6) / 1e6]);
+  }
+  if (!points.length) {
+    warnings.push(issue("EMPTY_ROUTE", path, "路线没有有效点，已忽略"));
+    return null;
+  }
+  let shape: SceneRoute["shape"] = "smooth";
+  if (raw.shape === "polyline") shape = "polyline";
+  else if (raw.shape != null && raw.shape !== "smooth") warnings.push(issue("INVALID_ROUTE_SHAPE", `${path}.shape`, "shape 仅支持 smooth/polyline，已回退 smooth"));
+  let speed: SceneRoute["speed"] = "uniform";
+  if (raw.speed === "soft" || raw.speed === "custom") speed = raw.speed;
+  else if (raw.speed != null && raw.speed !== "uniform") warnings.push(issue("INVALID_ROUTE_SPEED", `${path}.speed`, "speed 仅支持 uniform/soft/custom，已回退 uniform"));
+  let loop = true;
+  if (typeof raw.loop === "boolean") loop = raw.loop;
+  else if (raw.loop != null) warnings.push(issue("INVALID_ROUTE_LOOP", `${path}.loop`, "loop 必须是布尔值，已按 true 处理"));
+  return { points, shape, speed, loop };
+}
+
+const ENV_EQUIRECT_DATA_RE = /^data:image\/(?:png|jpe?g|webp|avif);/i;
+/** 全景图只接受本地/内联光栅图；远程 URL、data:text/html、带 .. 的路径一律拒绝 */
+function normalizeEnvEquirect(raw: unknown, path: string, warnings: ValidationIssue[]): string | undefined {
+  if (raw == null) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    warnings.push(issue("INVALID_ENV_EQUIRECT", path, "envEquirect 必须是非空字符串，已忽略"));
+    return undefined;
+  }
+  const v = raw.trim();
+  if (ENV_EQUIRECT_DATA_RE.test(v)) return v;
+  if (v.startsWith("blob:")) return v;
+  if (v.startsWith("/assets/") && !v.includes("..")) return v;
+  warnings.push(issue("ENV_EQUIRECT_REJECTED", path, "仅接受 data:image/(png|jpg|webp|avif)、blob: 或 /assets/ 本地全景图，远程/其他 URL 已拒绝"));
+  return undefined;
+}
+
 function normalizeEntity(
   raw: unknown,
   idx: number,
@@ -268,7 +340,7 @@ function normalizeEntity(
     errors.push(issue("UNKNOWN_ASSET", `${path}.assetId`, `未知或缺失的资产：${assetRaw || "(空)"}`));
     return null;
   }
-  if (parsed.kind === "actor" && assetRaw.startsWith("character:") && knownCharacterIds && !knownCharacterIds.has(parsed.characterId || "")) {
+  if (parsed.kind === "actor" && assetRaw.startsWith("character:") && knownCharacterIds && knownCharacterIds.size > 0 && !knownCharacterIds.has(parsed.characterId || "")) {
     errors.push(issue("UNKNOWN_CHARACTER", `${path}.assetId`, `未知角色资产：${assetRaw}`));
     return null;
   }
@@ -332,6 +404,12 @@ function normalizeEntity(
       if (poseOk) entity.pose = pose;
       else warnings.push(issue("INVALID_POSE", `${path}.pose`, "pose 含非有限数字，已忽略"));
     }
+    if (raw.route != null) {
+      const route = normalizeRoute(raw.route, `${path}.route`, warnings);
+      if (route) entity.route = route;
+    }
+  } else if (raw.route != null) {
+    warnings.push(issue("ROUTE_IGNORED", `${path}.route`, "route 仅支持角色实体（kind=actor），已忽略"));
   }
 
   if (typeof raw.assetVersion === "string" && /^[A-Za-z0-9_.-]{1,24}$/.test(raw.assetVersion)) {
@@ -449,8 +527,17 @@ function checkOverlaps(entities: SceneEntity[], warnings: ValidationIssue[]): vo
   }
 }
 
+export type SceneNormalizeOptions = {
+  source?: string;
+  adapter?: string;
+  /** 已知角色 id 集合；传入空集合表示「角色库已加载但为空」 */
+  knownCharacterIds?: ReadonlySet<string>;
+  /** 严格模式：场景含 character:<id> 而角色库为空时直接拒绝（Agent / 测试用） */
+  requireKnownCharacters?: boolean;
+};
+
 /** 归一化 + 校验：返回可安全写入的 SceneSpec（即使有 errors，返回的是尽力构造的只读诊断结果） */
-export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapter?: string; knownCharacterIds?: ReadonlySet<string> } = {}): SceneValidation {
+export function normalizeSceneSpec(raw: unknown, opts: SceneNormalizeOptions = {}): SceneValidation {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const base = emptyScene();
@@ -500,6 +587,19 @@ export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapte
     entities.push(e);
   }
 
+  // 角色库真实状态：空集合 ≠ 未提供。含 character:<id> 时不能假装校验过。
+  const knownCharacters = opts.knownCharacterIds;
+  const hasCharacterAsset = rawEntities.some(
+    (e) => isObj(e) && typeof e.assetId === "string" && e.assetId.trim().startsWith("character:"),
+  );
+  if (hasCharacterAsset) {
+    if (opts.requireKnownCharacters && (!knownCharacters || knownCharacters.size === 0)) {
+      errors.push(issue("CHARACTER_LIBRARY_EMPTY", "entities", "场景含 character:<id> 资产，但角色库为空；严格模式拒绝应用"));
+    } else if (knownCharacters && knownCharacters.size === 0) {
+      warnings.push(issue("CHARACTER_LIBRARY_EMPTY", "entities", "角色库为空或未加载：仅做结构校验，character:<id> 资产未验证"));
+    }
+  }
+
   const cameras: SceneCamera[] = [];
   const seenCamIds = new Set<string>();
   if (raw.cameras != null && !Array.isArray(raw.cameras)) errors.push(issue("INVALID_CAMERAS", "cameras", "cameras 必须是数组"));
@@ -533,6 +633,8 @@ export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapte
   const stage: SceneStageSettings = { fov, aspect, activeCameraId };
   if (typeof rawStage.lightPreset === "string") stage.lightPreset = rawStage.lightPreset.slice(0, 30);
   if (typeof rawStage.groundPreset === "string") stage.groundPreset = rawStage.groundPreset.slice(0, 30);
+  const envEquirect = normalizeEnvEquirect(rawStage.envEquirect, "stage.envEquirect", warnings);
+  if (envEquirect) stage.envEquirect = envEquirect;
 
   const scene: SceneSpec = {
     schemaVersion: SCENE_SPEC_VERSION,
@@ -550,6 +652,105 @@ export function normalizeSceneSpec(raw: unknown, opts: { source?: string; adapte
   return { scene, errors, warnings };
 }
 
+/**
+ * merge 应用：把 incoming 场景合并到 base 上。
+ * - 同 id 实体/机位：用 incoming 的字段覆盖（未给字段保留 base 值）
+ * - 新 id：追加
+ * - base 独有：保留（merge 只加不删；删除请用 patch remove_*）
+ * - incoming 内重复 id / 未知资产：整包拒绝，不半应用
+ * 返回的 scene.meta.revision 仍为 base 的 revision，由调用方递增。
+ */
+export function mergeSceneSpec(
+  base: SceneSpec,
+  incoming: unknown,
+  opts: SceneNormalizeOptions = {},
+): SceneValidation {
+  const errors: ValidationIssue[] = [];
+  const warnings: ValidationIssue[] = [];
+  if (!isObj(incoming)) {
+    errors.push(issue("INVALID_SCENE", "$", "场景必须是对象"));
+    return { scene: base, errors, warnings };
+  }
+  if (incoming.schemaVersion != null && incoming.schemaVersion !== SCENE_SPEC_VERSION) {
+    errors.push(issue("UNSUPPORTED_SCHEMA_VERSION", "schemaVersion", `仅支持 SceneSpec ${SCENE_SPEC_VERSION}，收到 ${String(incoming.schemaVersion)}`));
+  }
+  if (incoming.units != null && incoming.units !== "m") errors.push(issue("UNSUPPORTED_UNITS", "units", "仅支持米（m）"));
+  if (incoming.upAxis != null && incoming.upAxis !== "Y") errors.push(issue("UNSUPPORTED_UPAXIS", "upAxis", "仅支持 upAxis=Y"));
+  if (incoming.entities != null && !Array.isArray(incoming.entities)) {
+    errors.push(issue("INVALID_ENTITIES", "entities", "entities 必须是数组"));
+  }
+  if (incoming.cameras != null && !Array.isArray(incoming.cameras)) {
+    errors.push(issue("INVALID_CAMERAS", "cameras", "cameras 必须是数组"));
+  }
+  if (incoming.stage != null && !isObj(incoming.stage)) {
+    errors.push(issue("INVALID_STAGE", "stage", "stage 必须是对象"));
+  }
+  if (errors.length) return { scene: base, errors, warnings };
+
+  const entityMap = new Map<string, Record<string, unknown>>();
+  for (const e of base.entities) entityMap.set(e.id, clone(e) as unknown as Record<string, unknown>);
+  const incomingEntityIds = new Set<string>();
+  const rawEntities = incoming.entities == null ? [] : (incoming.entities as unknown[]);
+  // 严格模式只针对「本次传入」的 character 资产；base 里已有的角色不因本次模型改动被连带拒绝。
+  const incomingHasCharacter = rawEntities.some(
+    (e) => isObj(e) && typeof e.assetId === "string" && e.assetId.trim().startsWith("character:"),
+  );
+  if (incomingHasCharacter && opts.requireKnownCharacters && (!opts.knownCharacterIds || opts.knownCharacterIds.size === 0)) {
+    errors.push(issue("CHARACTER_LIBRARY_EMPTY", "entities", "本次合并含 character:<id> 资产，但角色库为空；严格模式拒绝应用"));
+    return { scene: base, errors, warnings };
+  }
+  for (let i = 0; i < rawEntities.length; i++) {
+    const raw = rawEntities[i];
+    const path = `entities[${i}]`;
+    if (!isObj(raw)) { errors.push(issue("INVALID_ENTITY", path, "必须是对象")); continue; }
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id || !ID_RE.test(id)) { errors.push(issue("INVALID_ID", `${path}.id`, "id 必填，且只能含字母数字 _ . : -（≤64）")); continue; }
+    if (incomingEntityIds.has(id)) { errors.push(issue("DUPLICATE_ID", `${path}.id`, `id 重复：${id}`)); continue; }
+    incomingEntityIds.add(id);
+    const next = clone(raw) as Record<string, unknown>;
+    next.id = id;
+    const prev = entityMap.get(id);
+    entityMap.set(id, prev ? { ...prev, ...next } : next);
+  }
+
+  const cameraMap = new Map<string, Record<string, unknown>>();
+  for (const c of base.cameras) cameraMap.set(c.id, clone(c) as unknown as Record<string, unknown>);
+  const incomingCameraIds = new Set<string>();
+  const rawCameras = incoming.cameras == null ? [] : (incoming.cameras as unknown[]);
+  for (let i = 0; i < rawCameras.length; i++) {
+    const raw = rawCameras[i];
+    const path = `cameras[${i}]`;
+    if (!isObj(raw)) { errors.push(issue("INVALID_CAMERA", path, "机位必须是对象")); continue; }
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id || !ID_RE.test(id)) { errors.push(issue("INVALID_CAMERA_ID", `${path}.id`, "机位 id 必填且合法")); continue; }
+    if (incomingCameraIds.has(id)) { errors.push(issue("DUPLICATE_CAMERA_ID", `${path}.id`, `机位 id 重复：${id}`)); continue; }
+    incomingCameraIds.add(id);
+    const next = clone(raw) as Record<string, unknown>;
+    next.id = id;
+    const prev = cameraMap.get(id);
+    cameraMap.set(id, prev ? { ...prev, ...next } : next);
+  }
+
+  let stage: SceneStageSettings = clone(base.stage);
+  if (isObj(incoming.stage)) stage = { ...stage, ...clone(incoming.stage) } as SceneStageSettings;
+
+  const mergedRaw: Record<string, unknown> = {
+    schemaVersion: SCENE_SPEC_VERSION,
+    units: "m",
+    upAxis: "Y",
+    meta: { ...base.meta, source: opts.source || base.meta.source, adapter: opts.adapter || base.meta.adapter },
+    entities: [...entityMap.values()],
+    cameras: [...cameraMap.values()],
+    stage,
+  };
+  if (incoming.poseTracks !== undefined) mergedRaw.poseTracks = clone(incoming.poseTracks);
+  else if (base.poseTracks) mergedRaw.poseTracks = clone(base.poseTracks);
+
+  if (errors.length) return { scene: base, errors, warnings };
+  // 合并后的整体校验：已有角色/本次角色都照常报 warning；严格拦截已在上面按 incoming 做过。
+  return normalizeSceneSpec(mergedRaw, { ...opts, requireKnownCharacters: false });
+}
+
 // ── Stage3D ↔ SceneSpec 映射 ─────────────────────────────────────
 export type StageSceneSnapshot = {
   actors: StageActor[];
@@ -559,6 +760,7 @@ export type StageSceneSnapshot = {
   activeCamId: string | null;
   lightPreset?: string;
   groundPreset?: string;
+  envEquirect?: string | null;
   poseTracks?: Record<string, unknown>;
 };
 
@@ -593,6 +795,14 @@ export function stageStateToSceneSpec(
         for (const [k, v] of Object.entries(a.pose)) if (isFiniteNum(v)) pose[k] = v;
         if (Object.keys(pose).length) base.pose = pose;
       }
+      if (a.route?.points?.length) {
+        base.route = {
+          points: a.route.points.map(copyVec),
+          shape: a.route.shape,
+          speed: a.route.speed,
+          loop: a.route.loop !== false,
+        };
+      }
     }
     return base;
   });
@@ -626,6 +836,7 @@ export function stageStateToSceneSpec(
       activeCameraId: state.activeCamId,
       ...(state.lightPreset ? { lightPreset: state.lightPreset } : {}),
       ...(state.groundPreset ? { groundPreset: state.groundPreset } : {}),
+      ...(state.envEquirect ? { envEquirect: state.envEquirect } : {}),
     },
   };
   if (state.poseTracks) scene.poseTracks = clone(state.poseTracks);
@@ -655,6 +866,15 @@ export function sceneSpecToStageState(scene: SceneSpec): StageSceneSnapshot {
         variant: (e.variant || "male_std") as StageActor["variant"],
         hairStyle: (e.hairStyle || "none") as StageActor["hairStyle"],
         ...(e.pose ? { pose: e.pose as unknown as NonNullable<StageActor["pose"]> } : {}),
+        ...(e.route && e.route.points.length ? {
+          route: {
+            points: e.route.points.map(copyVec),
+            shape: e.route.shape,
+            speed: e.route.speed,
+            loop: e.route.loop !== false,
+            playing: false,
+          },
+        } : {}),
       });
     } else {
       const propKind = (e.assetId.startsWith("prop:") ? e.assetId.slice("prop:".length) : "box") as StageActor["kind"];
@@ -679,6 +899,7 @@ export function sceneSpecToStageState(scene: SceneSpec): StageSceneSnapshot {
     activeCamId: scene.stage.activeCameraId,
     ...(scene.stage.lightPreset ? { lightPreset: scene.stage.lightPreset } : {}),
     ...(scene.stage.groundPreset ? { groundPreset: scene.stage.groundPreset } : {}),
+    ...(scene.stage.envEquirect ? { envEquirect: scene.stage.envEquirect } : {}),
     ...(scene.poseTracks ? { poseTracks: clone(scene.poseTracks) } : {}),
   };
 }

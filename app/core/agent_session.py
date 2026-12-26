@@ -140,6 +140,8 @@ class AgentSessionStore:
         self._checkpoint_enabled = False
         self._last_save = 0.0
         self._last_save_ok = True
+        self._save_failures = 0
+        self._last_save_error = ""
         self._ckpt_path: Optional[str] = None
 
     # ─────────── 检查点（跨重启持久化） ───────────
@@ -192,16 +194,34 @@ class AgentSessionStore:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, target)
-        except OSError as e:
+        except (OSError, TypeError, ValueError) as e:
             logger.warning("写入 Agent 检查点失败: %s", e)
             with self._mu:
                 self._last_save_ok = False
+                self._save_failures += 1
+                self._last_save_error = f"{type(e).__name__}: {e}"
             return False
         with self._mu:
             self._last_save_ok = True
+            self._save_failures = 0
+            self._last_save_error = ""
             for st in self._sessions.values():
                 st.checkpoint_saved_at = now
         return True
+
+    def save_health(self) -> Dict[str, Any]:
+        """检查点写盘健康度（供诊断 / 界面提示）。
+
+        原先保存失败只写一条 warning，调用方无法区分「存好了」与「一直没存上」；
+        这里把状态显式暴露出来，缺省值保持「健康」，不改变既有调用方行为。
+        """
+        with self._mu:
+            return {
+                "ok": self._last_save_ok,
+                "consecutive_failures": self._save_failures,
+                "last_error": self._last_save_error,
+                "last_save_at": self._last_save,
+            }
 
     def load_checkpoint(self, path: Optional[str] = None) -> Dict[str, Any]:
         """读取检查点并**以暂停态**恢复会话（绝不允许自动续跑）。
@@ -210,17 +230,28 @@ class AgentSessionStore:
         文件不存在 / 损坏时返回 ``{"ok": False, ...}``，不抛异常。
         """
         target = path or self._resolve_checkpoint_path()
-        summary: Dict[str, Any] = {"ok": False, "restored": 0, "paused": 0, "sessions": []}
+        summary: Dict[str, Any] = {"ok": False, "restored": 0, "paused": 0, "sessions": [],
+                                   "reason": "", "message": "", "path": target}
         if not os.path.isfile(target):
+            summary["reason"] = "missing"
+            summary["message"] = "没有找到会话检查点（首次使用属正常，无需处理）"
             return summary
         try:
             with open(target, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("读取 Agent 检查点失败，忽略: %s", e)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+            # 损坏不再静默忽略：给出原因与可执行的处理指引
+            logger.warning("读取 Agent 检查点失败，文件可能损坏: %s", e)
+            summary["reason"] = "corrupted"
+            summary["message"] = (
+                f"会话检查点读取失败（{type(e).__name__}）。不影响本次正常使用；"
+                f"如需彻底重来，可先备份再删除该文件：{target}"
+            )
             return summary
         items = raw.get("sessions") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
+            summary["reason"] = "corrupted"
+            summary["message"] = f"会话检查点结构异常（sessions 不是列表），已忽略：{target}"
             return summary
         restored = 0
         with self._mu:

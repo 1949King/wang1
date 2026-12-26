@@ -7,6 +7,7 @@
 import json
 import logging
 import os
+import threading
 from typing import Dict, Optional, List, Any
 from dataclasses import dataclass
 from PySide6.QtWidgets import (
@@ -38,6 +39,70 @@ def _safe_import_core(name):
             return __import__("core." + name, fromlist=["*"])
         except Exception:
             return None
+
+
+def _collect_env_diagnostics():
+    """后台线程内执行的环境检测，返回纯数据不触碰任何控件。"""
+    out = {}
+    rm = _safe_import_core("render_manager")
+    ai_mod = _safe_import_core("ai_engine")
+    ffmpeg_path = ""
+    if rm and hasattr(rm, "FFmpegTool"):
+        try:
+            ffmpeg_path = rm.FFmpegTool.find_ffmpeg() or ""
+        except Exception as e:
+            logger.debug("检测 ffmpeg 路径失败: %s", e)
+    if ffmpeg_path:
+        out["ffmpeg"] = ("✅", f"已就绪：{ffmpeg_path}")
+    else:
+        out["ffmpeg"] = ("❌", "未找到 ffmpeg，导出视频将不可用。请安装 FFmpeg 或配置其路径。")
+    ffprobe_path = ""
+    if rm and hasattr(rm, "FFmpegTool"):
+        try:
+            ffprobe_path = rm.FFmpegTool.find_ffprobe() or ""
+        except Exception as e:
+            logger.debug("检测 ffprobe 路径失败: %s", e)
+    if ffprobe_path:
+        out["ffprobe"] = ("✅", f"已就绪：{ffprobe_path}")
+    else:
+        out["ffprobe"] = ("❌", "未找到 ffprobe，媒体信息探测功能将受限。")
+    if rm and hasattr(rm, "HardwareDetector"):
+        try:
+            hw = rm.HardwareDetector.detect()
+            if hw.get("has_gpu"):
+                enc = hw.get("available_encoders") or []
+                out["gpu"] = ("✅", f"已启用硬件加速（{hw.get('gpu_vendor', 'gpu')}）· 可用编码器: {', '.join(enc) if enc else '软件编码'}")
+            elif hw.get("available_encoders"):
+                out["gpu"] = ("⚡", f"软件编码（无独立 GPU 加速卡），但可用编码器: {', '.join(hw['available_encoders'])}")
+            else:
+                out["gpu"] = ("ℹ️", "未检测到 GPU 硬件加速，将使用 CPU 软件编码（较慢但兼容性最好）。")
+        except Exception as e:
+            logger.debug("检测 GPU 失败: %s", e)
+            out["gpu"] = ("⚠️", "硬件加速检测失败，将回退软件编码。")
+    else:
+        out["gpu"] = ("ℹ️", "检测模块不可用，无法读取硬件信息。")
+    if ai_mod:
+        try:
+            engine = ai_mod.AIEngine()
+            providers = engine.get_available_providers()
+            labels = ", ".join(providers) if providers else "无"
+            local = [p for p in providers if p == "ollama"]
+            cloud = [p for p in providers if p != "ollama"]
+            note = ""
+            if local and not cloud:
+                note = "（仅本地 Ollama）"
+            elif cloud and not local:
+                note = "（云端模型）"
+            elif local and cloud:
+                note = "（本地 + 云端）"
+            status = "✅" if providers else "❌"
+            out["ai"] = (status, f"可用模型: {labels}{note}" if providers else "未配置可用模型 — 请到模型设置中配置。")
+        except Exception as e:
+            logger.error("检测 AI 能力失败: %s", e, exc_info=True)
+            out["ai"] = ("⚠️", f"AI 能力检测失败：{e}")
+    else:
+        out["ai"] = ("ℹ️", "AI 引擎模块不可用。")
+    return out
 
 
 class ModernLineEdit(QLineEdit):
@@ -1096,7 +1161,10 @@ class SettingsModule(BaseModule):
         try:
             data = {}
             # 导出 QSettings 中的所有键
+            sensitive = ("password", "passwd", "token", "secret", "api_key", "apikey", "auth")
             for key in self._settings.allKeys():
+                if any(word in str(key).lower() for word in sensitive):
+                    continue
                 data[key] = self._settings.value(key)
 
             # 同时导出功能开关状态
@@ -2609,79 +2677,34 @@ class EnvironmentDiagnosticDialog(QDialog):
         lo.addWidget(self._summary)
 
     # ── 核心：驱动 core 层检测并渲染结果 ──
+    _diag_ready = Signal(object)
+
     def _run_diagnostics(self):
+        if getattr(self, "_diag_running", False):
+            return
+        self._diag_running = True
         for row in self._rows:
             row["icon"].setText("⏳")
             row["detail"].setText("检测中…")
+        if getattr(self, "_diag_handler_ready", False) is False:
+            self._diag_ready.connect(self._on_diagnostics_ready)
+            self._diag_handler_ready = True
+        relay = self._diag_ready
 
-        rm = _safe_import_core("render_manager")
-        ai_mod = _safe_import_core("ai_engine")
-
-        # 1. FFmpeg / FFprobe
-        ffmpeg_path = ""
-        if rm and hasattr(rm, "FFmpegTool"):
+        def _work():
             try:
-                ffmpeg_path = rm.FFmpegTool.find_ffmpeg() or ""
+                result = _collect_env_diagnostics()
             except Exception as e:
-                logger.debug("检测 ffmpeg 路径失败: %s", e)
-        if ffmpeg_path:
-            self._set_row("ffmpeg", "✅", f"已就绪：{ffmpeg_path}")
-        else:
-            self._set_row("ffmpeg", "❌", "未找到 ffmpeg，导出视频将不可用。请安装 FFmpeg 或配置其路径。")
+                logger.exception("环境诊断后台检测失败")
+                result = {r["key"]: ("⚠️", f"检测失败：{e}") for r in self._rows}
+            relay.emit(result)
 
-        ffprobe_path = ""
-        if rm and hasattr(rm, "FFmpegTool"):
-            try:
-                ffprobe_path = rm.FFmpegTool.find_ffprobe() or ""
-            except Exception as e:
-                logger.debug("检测 ffprobe 路径失败: %s", e)
-        if ffprobe_path:
-            self._set_row("ffprobe", "✅", f"已就绪：{ffprobe_path}")
-        else:
-            self._set_row("ffprobe", "❌", "未找到 ffprobe，媒体信息探测功能将受限。")
+        threading.Thread(target=_work, daemon=True, name="env-diagnostics").start()
 
-        # 2. GPU 硬件加速
-        if rm and hasattr(rm, "HardwareDetector"):
-            try:
-                hw = rm.HardwareDetector.detect()
-                if hw.get("has_gpu"):
-                    enc = hw.get("available_encoders") or []
-                    self._set_row("gpu", "✅", f"已启用硬件加速（{hw.get('gpu_vendor', 'gpu')}）· 可用编码器: {', '.join(enc) if enc else '软件编码'}")
-                elif hw.get("available_encoders"):
-                    self._set_row("gpu", "⚡", f"软件编码（无独立 GPU 加速卡），但可用编码器: {', '.join(hw['available_encoders'])}")
-                else:
-                    self._set_row("gpu", "ℹ️", "未检测到 GPU 硬件加速，将使用 CPU 软件编码（较慢但兼容性最好）。")
-            except Exception as e:
-                logger.debug("检测 GPU 失败: %s", e)
-                self._set_row("gpu", "⚠️", "硬件加速检测失败，将回退软件编码。")
-        else:
-            self._set_row("gpu", "ℹ️", "检测模块不可用，无法读取硬件信息。")
-
-        # 3. AI 能力
-        if ai_mod:
-            try:
-                engine = ai_mod.AIEngine()
-                providers = engine.get_available_providers()
-                # 分离本地 / 云端便于展示
-                labels = ", ".join(providers) if providers else "无"
-                local = [p for p in providers if p == "ollama"]
-                cloud = [p for p in providers if p != "ollama"]
-                note = ""
-                if local and not cloud:
-                    note = "（仅本地 Ollama）"
-                elif cloud and not local:
-                    note = "（云端模型）"
-                elif local and cloud:
-                    note = "（本地 + 云端）"
-                status = "✅" if providers else "❌"
-                self._set_row("ai", status, f"可用模型: {labels}{note}" if providers else "未配置可用模型 — 请到模型设置中配置。")
-            except Exception as e:
-                logger.error("检测 AI 能力失败: %s", e, exc_info=True)
-                self._set_row("ai", "⚠️", f"AI 能力检测失败：{e}")
-        else:
-            self._set_row("ai", "ℹ️", "AI 引擎模块不可用。")
-
-        # 汇总
+    def _on_diagnostics_ready(self, result: dict):
+        self._diag_running = False
+        for key, (icon, detail) in (result or {}).items():
+            self._set_row(key, icon, detail)
         ok = sum(1 for r in self._rows if r["icon"].text() == "✅")
         warn = sum(1 for r in self._rows if r["icon"].text() in ("⚠️", "⚡", "ℹ️"))
         bad = sum(1 for r in self._rows if r["icon"].text() == "❌")
@@ -2721,8 +2744,6 @@ class EnvironmentDiagnosticDialog(QDialog):
         except Exception as e:
             logger.debug("启动时 FFmpeg 检测失败（不阻塞启动）: %s", e)
         return True
-
-
 
 
 

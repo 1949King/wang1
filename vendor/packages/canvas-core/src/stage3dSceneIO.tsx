@@ -11,6 +11,7 @@ import {
   SCENE_SPEC_VERSION,
   stageStateToSceneSpec,
   normalizeSceneSpec,
+  mergeSceneSpec,
   sceneSpecToStageState,
   diffSceneSpec,
   applyScenePatch,
@@ -27,6 +28,7 @@ export type Stage3dSceneIODeps = {
   activeCamId: string | null;
   lightPreset: LightPreset;
   groundPreset: GroundPreset;
+  envEquirect: string | null;
   poseTracks: Record<string, PoseKeyframe[]>;
   setActors: Dispatch<SetStateAction<StageActor[]>>;
   setCameras: Dispatch<SetStateAction<StageCamera[]>>;
@@ -35,10 +37,13 @@ export type Stage3dSceneIODeps = {
   setActiveCamId: Dispatch<SetStateAction<string | null>>;
   setLightPreset: Dispatch<SetStateAction<LightPreset>>;
   setGroundPreset: Dispatch<SetStateAction<GroundPreset>>;
+  setEnvEquirect: Dispatch<SetStateAction<string | null>>;
   setPoseTracks: Dispatch<SetStateAction<Record<string, PoseKeyframe[]>>>;
   setSelectedId: Dispatch<SetStateAction<string | null>>;
   onStatus: (message: string) => void;
   pushUndo: () => void;
+  /** 抓取一帧当前 3D 画面（D1 节点内预览）；未就绪返回 null，不伪造图片 */
+  capturePreview?: (maxWidth: number) => string | null;
 };
 
 export type SceneApplyInput = {
@@ -47,6 +52,10 @@ export type SceneApplyInput = {
   expectedRevision?: number | null;
   dry_run?: boolean;
   source?: string;
+  /** replace（默认）整份替换；merge 只加/改，保留当前场景独有实体 */
+  mode?: "replace" | "merge";
+  /** 严格模式：角色库为空时，含 character:<id> 的场景直接拒绝 */
+  requireKnownCharacters?: boolean;
 };
 
 export type SceneExportResult = {
@@ -75,10 +84,18 @@ export type SceneApplyResult = {
   message: string;
 };
 
+export type ScenePreviewResult = {
+  ok: boolean;
+  dataUrl?: string;
+  errors: ValidationIssue[];
+  message: string;
+};
+
 type SceneIOHandler = {
   exportScene: () => SceneExportResult;
   exportPatch: () => ScenePatchExportResult;
   applyScene: (input: SceneApplyInput) => SceneApplyResult;
+  previewScene?: (maxWidth: number) => ScenePreviewResult;
 };
 
 let sceneIOHandler: SceneIOHandler | null = null;
@@ -120,6 +137,15 @@ export function requestStage3dSceneApply(input: SceneApplyInput): SceneApplyResu
   return sceneIOHandler.applyScene(input);
 }
 
+/** 抓取一帧当前 3D 画面，供节点内预览（D1）。未挂载/未就绪一律失败，不缓存、不伪造。 */
+export function requestStage3dScenePreview(maxWidth = 320): ScenePreviewResult {
+  if (!sceneIOHandler || !sceneIOHandler.previewScene) {
+    return { ok: false, errors: [{ code: "STAGE_NOT_MOUNTED", path: "$", message: "3D 导演台尚未打开" }], message: "3D 导演台尚未打开，无法生成预览" };
+  }
+  const width = Math.max(64, Math.min(640, Math.round(Number(maxWidth) || 320)));
+  return sceneIOHandler.previewScene(width);
+}
+
 export function _resetStage3dSceneIOForTest(): void {
   sceneIOHandler = null;
   pendingSceneApplies.length = 0;
@@ -155,6 +181,7 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
         activeCamId: d.activeCamId,
         ...(d.lightPreset ? { lightPreset: d.lightPreset } : {}),
         ...(d.groundPreset ? { groundPreset: d.groundPreset } : {}),
+        ...(d.envEquirect ? { envEquirect: d.envEquirect } : {}),
         poseTracks: d.poseTracks as unknown as Record<string, unknown>,
       },
       { revision, source: "stage3d", adapter: "stageSpec-0.1" },
@@ -178,6 +205,7 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
       d.setActiveCamId(activeCamId);
       if (mapped.lightPreset && VALID_LIGHTS.includes(mapped.lightPreset)) d.setLightPreset(mapped.lightPreset as LightPreset);
       if (mapped.groundPreset && VALID_GROUNDS.includes(mapped.groundPreset)) d.setGroundPreset(mapped.groundPreset as GroundPreset);
+      if (mapped.envEquirect !== undefined) d.setEnvEquirect(mapped.envEquirect);
       d.setPoseTracks((mapped.poseTracks as Record<string, PoseKeyframe[]> | undefined) ?? {});
       d.setSelectedId(mapped.actors.find((a) => a.kind === "actor")?.id ?? mapped.actors[0]?.id ?? null);
       revisionRef.current = revision;
@@ -191,6 +219,7 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
           activeCamId,
           lightPreset: mapped.lightPreset && VALID_LIGHTS.includes(mapped.lightPreset) ? (mapped.lightPreset as LightPreset) : d.lightPreset,
           groundPreset: mapped.groundPreset && VALID_GROUNDS.includes(mapped.groundPreset) ? (mapped.groundPreset as GroundPreset) : d.groundPreset,
+          envEquirect: mapped.envEquirect !== undefined ? mapped.envEquirect : d.envEquirect,
           poseTracks: (mapped.poseTracks as Record<string, PoseKeyframe[]> | undefined) ?? {},
         },
         revision,
@@ -216,24 +245,37 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
       applyScene: (input) => {
         const dryRun = Boolean(input.dry_run);
         if (input.scene != null) {
-          const knownCharacterIds = knownCharRef.current.length > 0
-            ? new Set(knownCharRef.current.map((c) => String(c.id || "")).filter(Boolean))
-            : undefined;
-          const normalized = normalizeSceneSpec(input.scene, { source: input.source || "agent", adapter: "sceneSpec-0.1", knownCharacterIds });
-          if (normalized.errors.length) {
-            return { ok: false, applied: false, queued: false, dryRun, errors: normalized.errors, warnings: normalized.warnings, message: "场景校验失败，未修改" };
-          }
+          const knownCharacterIds = new Set(
+            knownCharRef.current.map((c) => String(c.id || "")).filter(Boolean),
+          );
+          const mode = input.mode === "merge" ? "merge" : "replace";
           const d = depsRef.current;
+          const normalizeOpts = {
+            source: input.source || "agent",
+            adapter: "sceneSpec-0.1",
+            knownCharacterIds,
+            requireKnownCharacters: Boolean(input.requireKnownCharacters),
+          };
+          const normalized = mode === "merge"
+            ? mergeSceneSpec(snapshotOf(d, revisionRef.current), input.scene, normalizeOpts)
+            : normalizeSceneSpec(input.scene, normalizeOpts);
+          if (normalized.errors.length) {
+            return {
+              ok: false, applied: false, queued: false, dryRun,
+              errors: normalized.errors, warnings: normalized.warnings,
+              message: mode === "merge" ? "场景合并校验失败，未修改" : "场景校验失败，未修改",
+            };
+          }
           const revision = revisionRef.current + 1;
           normalized.scene.meta.revision = revision;
           if (dryRun) {
-            return { ok: true, applied: false, queued: false, dryRun: true, scene: normalized.scene, errors: [], warnings: normalized.warnings, revision: revisionRef.current, message: `dry_run 通过：${normalized.scene.entities.length} 个实体，${normalized.scene.cameras.length} 个机位` };
+            return { ok: true, applied: false, queued: false, dryRun: true, scene: normalized.scene, errors: [], warnings: normalized.warnings, revision: revisionRef.current, message: `${mode === "merge" ? "merge " : ""}dry_run 通过：${normalized.scene.entities.length} 个实体，${normalized.scene.cameras.length} 个机位` };
           }
           // 无 camera 的场景保留当前机位（AI 常只给模型不想动镜头）
           const appliedScene = applySpecToStage(normalized.scene, revision, input.source || "agent");
           const dAfter = depsRef.current;
-          dAfter.onStatus(`已应用场景 v${revision}：${appliedScene.entities.length} 个实体 · ${appliedScene.cameras.length} 个机位`);
-          return { ok: true, applied: true, queued: false, dryRun: false, scene: appliedScene, errors: [], warnings: normalized.warnings, revision, message: "场景已应用" };
+          dAfter.onStatus(`已${mode === "merge" ? "合并" : "应用"}场景 v${revision}：${appliedScene.entities.length} 个实体 · ${appliedScene.cameras.length} 个机位`);
+          return { ok: true, applied: true, queued: false, dryRun: false, scene: appliedScene, errors: [], warnings: normalized.warnings, revision, message: mode === "merge" ? "场景已合并" : "场景已应用" };
         }
         if (input.patch != null) {
           const d = depsRef.current;
@@ -252,6 +294,17 @@ export function useStage3dSceneIO(deps: Stage3dSceneIODeps): void {
         }
         return { ok: false, applied: false, queued: false, dryRun, errors: [{ code: "MISSING_SCENE_OR_PATCH", path: "$", message: "需要 scene 或 patch" }], warnings: [], message: "需要 scene 或 patch" };
       },
+      previewScene: (maxWidth) => {
+        const capture = depsRef.current.capturePreview;
+        if (!capture) {
+          return { ok: false, errors: [{ code: "PREVIEW_UNAVAILABLE", path: "$", message: "当前 3D 导演台不支持预览帧" }], message: "当前 3D 导演台不支持预览帧" };
+        }
+        const dataUrl = capture(maxWidth);
+        if (!dataUrl) {
+          return { ok: false, errors: [{ code: "PREVIEW_NOT_READY", path: "$", message: "3D 画面尚未就绪（未上传或首帧未渲染）" }], message: "3D 画面尚未就绪，无法生成预览" };
+        }
+        return { ok: true, dataUrl, errors: [], message: `已抓取预览帧（宽 ${maxWidth}px）` };
+      },
     });
     return release;
   }, []);
@@ -262,6 +315,7 @@ export function Stage3dSceneIOSection() {
   const [text, setText] = useState("");
   const [msg, setMsg] = useState("");
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
+  const characterCount = useCanvasStore((s) => s.characters.length);
 
   const toText = (v: unknown) => JSON.stringify(v, null, 2);
   const doExport = () => {
@@ -301,6 +355,9 @@ export function Stage3dSceneIOSection() {
     <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid rgba(148,163,184,.25)", display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="section-title" style={{ marginBottom: 0 }}>场景 JSON · 双向同步 <span className="muted tiny">v{SCENE_SPEC_VERSION}</span></div>
       <p className="muted tiny" style={{ margin: 0 }}>导出后交给支持 Code2Video 的模型修改；或把 AI 返回的场景/patch JSON 粘贴回来应用。</p>
+      {characterCount === 0 ? (
+        <p className="muted tiny" style={{ margin: 0 }}>角色库未加载：本次只做结构校验，character:&lt;id&gt; 资产无法验证。</p>
+      ) : null}
       <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
         <button type="button" className="chip" onClick={doExport}>导出场景</button>
         <button type="button" className="chip" onClick={doPatch}>导出增量 patch</button>

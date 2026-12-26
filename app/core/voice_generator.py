@@ -515,17 +515,22 @@ class AIVoiceGenerator:
             import tempfile, os, subprocess, sys
             tmp = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
             tmp.close()
-            tts = TTS(model_name="tts_models/zh-CN/baker/tacotron2-DDC-GST")
-            tts.tts_to_file(text=text, file_path=tmp.name)
-            result = subprocess.run([
-                "ffmpeg", "-y", "-i", tmp.name,
-                "-f", "f32le", "-acodec", "pcm_f32le",
-                "-ar", str(sample_rate), "-ac", "1", "pipe:1"
-            ], capture_output=True, timeout=60,
-               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-            os.unlink(tmp.name)
-            if result.returncode == 0 and result.stdout:
-                return np.frombuffer(result.stdout, dtype=np.float32)
+            try:
+                tts = TTS(model_name="tts_models/zh-CN/baker/tacotron2-DDC-GST")
+                tts.tts_to_file(text=text, file_path=tmp.name)
+                result = subprocess.run([
+                    "ffmpeg", "-y", "-i", tmp.name,
+                    "-f", "f32le", "-acodec", "pcm_f32le",
+                    "-ar", str(sample_rate), "-ac", "1", "pipe:1"
+                ], capture_output=True, timeout=60,
+                   creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+                if result.returncode == 0 and result.stdout:
+                    return np.frombuffer(result.stdout, dtype=np.float32)
+            finally:
+                try:
+                    os.unlink(tmp.name)
+                except OSError:
+                    logger.debug("[VoiceGenerator] 清理 Coqui 临时文件失败", exc_info=True)
         except ImportError as e:
             logger.debug(f"[VoiceGenerator] pyttsx3不可用: {e}")
         except Exception as e:
@@ -542,17 +547,22 @@ class AIVoiceGenerator:
             from gtts import gTTS
             tmp = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False)
             tmp.close()
-            tts = gTTS(text=text, lang='zh-cn', slow=False)
-            tts.save(tmp.name)
-            result = subprocess.run([
-                "ffmpeg", "-y", "-i", tmp.name,
-                "-f", "f32le", "-acodec", "pcm_f32le",
-                "-ar", str(sample_rate), "-ac", "1", "pipe:1"
-            ], capture_output=True, timeout=30,
-               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-            os.unlink(tmp.name)
-            if result.returncode == 0 and result.stdout:
-                return np.frombuffer(result.stdout, dtype=np.float32)
+            try:
+                tts = gTTS(text=text, lang='zh-cn', slow=False)
+                tts.save(tmp.name)
+                result = subprocess.run([
+                    "ffmpeg", "-y", "-i", tmp.name,
+                    "-f", "f32le", "-acodec", "pcm_f32le",
+                    "-ar", str(sample_rate), "-ac", "1", "pipe:1"
+                ], capture_output=True, timeout=30,
+                   creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+                if result.returncode == 0 and result.stdout:
+                    return np.frombuffer(result.stdout, dtype=np.float32)
+            finally:
+                try:
+                    os.unlink(tmp.name)
+                except OSError:
+                    logger.debug("[VoiceGenerator] 清理 gTTS 临时文件失败", exc_info=True)
         except ImportError as e:
             logger.debug(f"[VoiceGenerator] gTTS不可用: {e}")
         except Exception as e:
@@ -561,25 +571,31 @@ class AIVoiceGenerator:
         # 尝试 edge-tts
         try:
             import tempfile, os, subprocess, sys
+            import shutil
+            if not shutil.which("edge-tts"):
+                raise FileNotFoundError("edge-tts not installed")
             tmp = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False)
             tmp.close()
-            subprocess.run([
-                "edge-tts", "--text", text, "--voice", "zh-CN-XiaoxiaoNeural",
-                "--write-media", tmp.name
-            ], capture_output=True, timeout=30,
-               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-            if os.path.getsize(tmp.name) > 100:
-                result = subprocess.run([
-                    "ffmpeg", "-y", "-i", tmp.name,
-                    "-f", "f32le", "-acodec", "pcm_f32le",
-                    "-ar", str(sample_rate), "-ac", "1", "pipe:1"
+            try:
+                subprocess.run([
+                    "edge-tts", "--text", text, "--voice", "zh-CN-XiaoxiaoNeural",
+                    "--write-media", tmp.name
                 ], capture_output=True, timeout=30,
                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-                os.unlink(tmp.name)
-                if result.returncode == 0 and result.stdout:
-                    return np.frombuffer(result.stdout, dtype=np.float32)
-            else:
-                os.unlink(tmp.name)
+                if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 100:
+                    result = subprocess.run([
+                        "ffmpeg", "-y", "-i", tmp.name,
+                        "-f", "f32le", "-acodec", "pcm_f32le",
+                        "-ar", str(sample_rate), "-ac", "1", "pipe:1"
+                    ], capture_output=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+                    if result.returncode == 0 and result.stdout:
+                        return np.frombuffer(result.stdout, dtype=np.float32)
+            finally:
+                try:
+                    os.unlink(tmp.name)
+                except OSError:
+                    logger.debug("[VoiceGenerator] 清理 edge-tts 临时文件失败", exc_info=True)
         except Exception as e:
             logger.debug(f"[VoiceGenerator] edge-tts生成音频失败: {e}")
 

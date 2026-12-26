@@ -246,7 +246,7 @@ class TasksModule(BaseModule):
             btn_layout.setSpacing(4)
             
             task_idx = i  # 闭包捕获
-            if task["status"] != "已完成":
+            if task["status"] not in ("已完成", "已取消", "失败"):
                 for text, color in [("暂停", "#ff9800"), ("取消", "#f44336")]:
                     btn = QPushButton(text)
                     btn.setStyleSheet(f"""
@@ -306,7 +306,6 @@ class TasksModule(BaseModule):
             from PySide6.QtCore import QTimer
             self._progress_timer = QTimer(self)
             self._progress_timer.timeout.connect(self._sync_task_progress)
-            self._progress_timer.start(1000)
         except Exception as e:
             logger.warning(f"批量任务管理器初始化失败: {e}")
             self._batch_mgr = None
@@ -328,8 +327,8 @@ class TasksModule(BaseModule):
                 return {"status": "success", "output": getattr(result, 'output_path', '')}
             except Exception as e:
                 logger.warning(f"剪辑处理器出错: {e}")
-                progress_callback(100, f"处理完成(部分失败): {e}")
-                return {"status": "partial", "error": str(e)}
+                progress_callback(0, f"剪辑失败: {e}")
+                return {"status": "error", "error": str(e)}
         
         # 无输入视频时返回明确状态，不伪造进度
         return {
@@ -354,9 +353,11 @@ class TasksModule(BaseModule):
                 )
                 if result.get("success"):
                     progress_callback(100, "AI生成完成")
+                    return {"status": "success", "result": result}
                 else:
-                    progress_callback(100, f"处理完成: {result.get('errors', ['部分失败'])}")
-                return {"status": "success" if result.get("success") else "partial", "result": result}
+                    errs = result.get("errors", ["部分失败"])
+                    progress_callback(0, f"AI处理失败: {errs}")
+                    return {"status": "error", "error": str(errs), "result": result}
             except Exception as e:
                 logger.warning(f"AI生成处理器出错: {e}")
                 progress_callback(100, f"AI处理出错: {e}")
@@ -546,6 +547,8 @@ class TasksModule(BaseModule):
             "queue_id": queue_id,
             "batch_task_id": batch_task_id,
         })
+        if getattr(self, "_progress_timer", None) is not None:
+            self._progress_timer.start(1000)
         self._refresh_table()
     
     def _toggle_pause_task(self, task: dict):
@@ -587,7 +590,6 @@ class TasksModule(BaseModule):
         ("✍️ AI批量生成文案", "AI生成", "批量输入关键词，AI自动生成短视频标题和文案"),
         ("📤 批量导出多格式", "导出", "选择视频，一键导出抖音/B站/小红书等多平台格式"),
         ("🔄 视频格式转码", "转码", "批量转换视频格式/分辨率/帧率，支持 GPU 加速"),
-        ("🔊 音频提取+降噪", "音频", "从视频中提取人声，AI降噪并导出MP3"),
     ]
 
     def _show_task_templates(self):
@@ -609,7 +611,13 @@ class TasksModule(BaseModule):
         都是 `if queue_id:` 才生效）。改为复用 _add_task_to_queue，和手动新建任务
         走同一条真正入队的路径。
         """
-        self._add_task_to_queue(name, task_type)
+        video_path, _ = QFileDialog.getOpenFileName(
+            self, f"{name} - 选择视频文件", "",
+            "视频文件 (*.mp4 *.avi *.mov *.mkv *.flv *.wmv *.webm)",
+        )
+        if not video_path:
+            return
+        self._add_task_to_queue(name, task_type, video_path)
 
     # ── 任务详情与日志 ──
 
@@ -752,14 +760,33 @@ class TasksModule(BaseModule):
                         break
             if changed:
                 self._refresh_table()
+            if not any(t.get("status") in ("等待中", "进行中", "已暂停") for t in self._tasks):
+                timer = getattr(self, "_progress_timer", None)
+                if timer is not None:
+                    timer.stop()
         except Exception as e:
             logger.debug(f"同步任务进度失败: {e}")
+
+    def cleanup(self):
+        """退出时停止任务中心轮询定时器。"""
+        timer = getattr(self, "_progress_timer", None)
+        if timer is not None:
+            timer.stop()
     
     @Slot(str, str)
     def _on_batch_task_finished(self, queue_id: str, batch_task_id: str):
         """任务完成槽函数（主线程安全，由 QMetaObject.invokeMethod 调度）"""
+        status_map = {
+            "pending": "等待中", "running": "进行中",
+            "completed": "已完成", "failed": "失败",
+            "cancelled": "已取消", "paused": "已暂停",
+        }
         for task in self._tasks:
-            if task.get("queue_id") == queue_id:
-                task["status"] = "已完成"
-                task["progress"] = 100
+            if task.get("queue_id") != queue_id or task.get("batch_task_id") != batch_task_id:
+                continue
+            queue = self._batch_mgr.task_queues.get(queue_id) if self._batch_mgr else None
+            bt = next((t for t in (queue.tasks if queue else []) if t.task_id == batch_task_id), None)
+            if bt is not None:
+                task["status"] = status_map.get(bt.status.value, task.get("status", "等待中"))
+                task["progress"] = int(bt.progress)
         self._refresh_table()

@@ -245,6 +245,28 @@ export function buildModelActor(modelId: string, index = 0, placement?: Partial<
   };
 }
 
+/**
+ * 换资产（A4）：把任意选中实体转成模型库实例，只保留摆放（位置/旋转/缩放）与颜色槽位。
+ * 角色/旧几何专属字段（pose/variant/hairStyle/route）整体丢弃，避免「模型却带人体关节」的脏数据往返。
+ * 未知 modelId 返回 null（调用方应保持原实体不变，不静默换成 cube）。
+ */
+export function convertActorToLibraryModel(actor: StageActor, modelId: string): StageActor | null {
+  const spec = MODEL_BY_ID.get(modelId);
+  if (!spec) return null;
+  return {
+    id: actor.id,
+    name: actor.name,
+    kind: "model",
+    color: spec.color,
+    position: actor.position,
+    rotationY: actor.rotationY,
+    scale: actor.scale,
+    modelId: spec.id,
+    assetId: `model:${spec.id}`,
+    ...(PARAMETRIC_RECT_IDS.has(spec.id) && actor.dims ? { dims: actor.dims } : {}),
+  };
+}
+
 /** 把 AI/批量摆放应用到演员数组：clear 只清模型库实例，绝不动人模与机位 */
 export function applyModelPlacements(
   actors: StageActor[],

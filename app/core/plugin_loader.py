@@ -7,6 +7,7 @@ B3 收敛标记 (2026-05-31): 动态热加载, 与 plugin_hotloader.py 互补
 
 import os
 import sys
+import ast
 import importlib
 import importlib.util
 import json
@@ -21,6 +22,40 @@ from pathlib import Path
 from datetime import datetime
 
 logger = logging.getLogger("plugin_loader")
+
+_PLUGIN_BLOCKED_IMPORTS = {
+    "subprocess", "socket", "ctypes", "multiprocessing", "urllib", "requests",
+    "http", "ftplib", "pickle", "marshal", "telnetlib", "webbrowser",
+}
+
+
+def _static_plugin_precheck(file_path: str) -> Optional[str]:
+    """插件扫描期静态预检：解析失败、危险导入/调用或缺少 Plugin 类都拒绝执行。"""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            tree = ast.parse(f.read(), filename=file_path)
+    except Exception as e:
+        return f"语法解析失败: {e}"
+    has_plugin = any(isinstance(n, ast.ClassDef) and n.name == "Plugin" for n in tree.body)
+    if not has_plugin:
+        return "缺少顶层 Plugin 类"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in _PLUGIN_BLOCKED_IMPORTS:
+                    return f"禁止导入敏感模块: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in _PLUGIN_BLOCKED_IMPORTS:
+                return f"禁止导入敏感模块: {node.module}"
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if name in ("eval", "exec", "compile", "__import__"):
+                return f"禁止调用危险函数: {name}"
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                if name in ("system", "popen", "spawnl", "spawnv", "execv", "execlp", "fork"):
+                    return f"禁止调用危险函数: os.{name}"
+    return None
 
 
 class PluginType(Enum):
@@ -373,6 +408,10 @@ class PluginLoader:
     def _discover_plugin_from_file(self, file_path: str) -> Optional[PluginInfo]:
         """从文件发现插件"""
         try:
+            blocked = _static_plugin_precheck(file_path)
+            if blocked:
+                logger.warning("跳过插件 %s: %s", file_path, blocked)
+                return None
             spec = importlib.util.spec_from_file_location(
                 os.path.basename(file_path), 
                 file_path
@@ -401,6 +440,10 @@ class PluginLoader:
         try:
             init_file = os.path.join(package_path, "__init__.py")
             if not os.path.exists(init_file):
+                return None
+            blocked = _static_plugin_precheck(init_file)
+            if blocked:
+                logger.warning("跳过插件包 %s: %s", package_path, blocked)
                 return None
             
             package_name = os.path.basename(package_path)
@@ -465,11 +508,12 @@ class PluginLoader:
     def _load_module(self, file_path: str) -> Optional[Any]:
         """加载模块"""
         try:
+            stem = os.path.splitext(os.path.basename(file_path))[0] if os.path.isfile(file_path) else os.path.basename(file_path)
+            digest = hashlib.sha1(os.path.abspath(file_path).encode("utf-8")).hexdigest()[:12]
+            module_name = f"shiguang_plugin.{digest}.{stem}"
             if os.path.isfile(file_path):
-                module_name = os.path.splitext(os.path.basename(file_path))[0]
                 spec = importlib.util.spec_from_file_location(module_name, file_path)
             else:
-                module_name = os.path.basename(file_path)
                 init_file = os.path.join(file_path, "__init__.py")
                 spec = importlib.util.spec_from_file_location(module_name, init_file)
             

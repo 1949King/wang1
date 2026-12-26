@@ -30,6 +30,8 @@ sys.path.insert(0, ROOT)
 
 EDITOR_REL = "app/modules/lego/editor_module.py"
 STORE_REL = "app/core/timeline_store.py"
+# 2026-12-13：整条替换实现迁出宿主到 mixin，本守卫跟着搬家（断言口径不变）
+WRITE_REL = "app/core/timeline_tx.py"
 
 problems = []
 
@@ -192,9 +194,9 @@ def check_entrypoints_wired() -> None:
                 _fail(f"⑥ {name} 的 base_revision 缺省不是 None"
                       "（会让既有调用方突然开始校验）")
 
-    src = open(os.path.join(ROOT, EDITOR_REL), "r", encoding="utf-8").read()
+    src = open(os.path.join(ROOT, WRITE_REL), "r", encoding="utf-8").read()
     start = src.find("def agent_replace_timeline_clips")
-    end = src.find("def agent_apply_storyboard_durations", start)
+    end = src.find("def _snapshot_timeline_state", start)
     body = src[start:end] if end > start else ""
     # 载荷结构在 store（`conflict_payload`）：本文件受单文件规模守卫约束，
     # 宿主侧只允许一行闸门调用，故断言「调了闸」而不是「在这里拼了 dict」。

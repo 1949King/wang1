@@ -739,6 +739,8 @@ export default function AgentPanel({
             expectedRevision: params.expectedRevision ?? null,
             dry_run: Boolean(params.dry_run),
             source: "agent",
+            mode: params.mode === "merge" ? "merge" : undefined,
+            requireKnownCharacters: true,
           });
           if (!res.ok) {
             await reply(false, { error: res.message, errors: res.errors, warnings: res.warnings });

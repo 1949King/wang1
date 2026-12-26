@@ -4,6 +4,8 @@
 `GET  /host/execution-status` —— 执行层快照：算力档位、本地引擎、硬件档、λ、云端可用性。
 `POST /host/execution-bias`   —— 设置混合算力偏好（0=纯本地 … 50=动态混合 … 100=纯云端）。
 `GET  /host/execution-plan`   —— 只读试算：给某个能力出一份调度计划（不执行生成）。
+`GET  /host/model-capabilities` —— 统一模型能力表（E1，只读快照，不下载不联网）。
+`GET  /host/model-route`      —— 只读候选筛选（E2，按条件回答「谁满足」，不做最终路由）。
 
 为什么单开 mixin：`canvas_routes_post.py` 已 1,982/2,000 行，按 dub/roughcut/digital_human
 先例外开，避免撞规模守卫。
@@ -117,3 +119,97 @@ class CanvasExecutionRoutesMixin:
         except Exception as e:
             logger.debug("[/host/execution-plan] 失败", exc_info=True)
             self._json(500, {"ok": False, "message": f"执行层试算失败: {e}"})
+
+    @_route_get("/host/model-capabilities")
+    def _g_host_model_capabilities(self, parsed) -> None:
+        """统一模型能力表（E1）：一次 collect 的只读快照，不下载、不联网。"""
+        cs = _cs()
+        if not cs._check_host_token(self):
+            self._json(401, {"ok": False, "message": "unauthorized"})
+            return
+        try:
+            from app.core.ai import model_capability_registry as reg
+
+            self._json(200, {
+                "ok": True,
+                **reg.snapshot(),
+                "note": "只读能力表：不是路由结论；最终选谁由执行规划器决定",
+            })
+        except Exception as e:
+            logger.debug("[/host/model-capabilities] 失败", exc_info=True)
+            self._json(500, {"ok": False, "message": f"模型能力表读取失败: {e}"})
+
+    @_route_get("/host/model-route")
+    def _g_host_model_route(self, parsed) -> None:
+        """只读候选路由（E2）：按条件回答「谁满足」，不执行生成、不决定最终选谁。
+
+        非法枚举/数字一律 400，不静默当成无候选 —— 否则用户会以为「没有模型能用」。
+        """
+        cs = _cs()
+        if not cs._check_host_token(self):
+            self._json(401, {"ok": False, "message": "unauthorized"})
+            return
+        try:
+            from urllib.parse import parse_qs
+
+            from app.core.ai import model_capability_registry as reg
+
+            qs = parse_qs(getattr(parsed, "query", "") or "")
+
+            def _one(name: str) -> str:
+                return (qs.get(name) or [""])[0].strip()
+
+            capability = _one("capability")
+            runtime = _one("runtime")
+            mode = _one("mode")
+            resolution = _one("resolution")
+            if capability and capability not in (reg.CAP_IMAGE, reg.CAP_VIDEO):
+                self._json(400, {"ok": False, "message": "capability 只能是 image / video"})
+                return
+            if runtime and runtime not in (reg.RUNTIME_LOCAL, reg.RUNTIME_CLOUD):
+                self._json(400, {"ok": False, "message": "runtime 只能是 local / cloud"})
+                return
+            if mode and mode not in reg.KNOWN_MODES:
+                self._json(400, {"ok": False, "message": f"mode 未登记：{mode}"})
+                return
+            duration_raw = _one("max_duration_s")
+            limit_raw = _one("limit")
+            try:
+                max_duration = float(duration_raw) if duration_raw else None
+                limit = int(limit_raw) if limit_raw else None
+            except ValueError:
+                self._json(400, {"ok": False, "message": "max_duration_s / limit 必须是数字"})
+                return
+            if max_duration is not None and not max_duration > 0:
+                self._json(400, {"ok": False, "message": "max_duration_s 必须大于 0"})
+                return
+            if limit is not None and limit < 0:
+                self._json(400, {"ok": False, "message": "limit 不能为负"})
+                return
+            require_installed = _one("require_installed").lower() in ("1", "true", "yes", "on")
+            result = reg.select_models(
+                mode=mode,
+                capability=capability,
+                runtime=runtime,
+                require_installed=require_installed,
+                max_duration_s=max_duration,
+                resolution=resolution,
+                limit=limit,
+            )
+            self._json(200, {
+                "ok": True,
+                **result,
+                "request": {
+                    "mode": mode,
+                    "capability": capability,
+                    "runtime": runtime,
+                    "resolution": resolution,
+                    "max_duration_s": max_duration,
+                    "require_installed": require_installed,
+                    "limit": limit,
+                },
+                "note": "只读候选：不是最终路由；最终选谁由执行规划器决定",
+            })
+        except Exception as e:
+            logger.debug("[/host/model-route] 失败", exc_info=True)
+            self._json(500, {"ok": False, "message": f"模型候选读取失败: {e}"})

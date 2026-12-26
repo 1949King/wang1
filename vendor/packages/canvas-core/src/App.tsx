@@ -62,7 +62,7 @@ import { acceptCompliance, acceptComplianceRemote, decideCompliance, fetchRemote
 import { COMPLIANCE_VERSION } from "./complianceDoc";
 import { MediaViewerHost } from "./MediaViewerHost";
 import { TaskCenterPanel } from "./TaskCenterPanel";
-import { resolveStatus } from "./nodeStatus";
+import { applyNodeGenerationProgress, generatableTargets } from "./nodeGenerationProgress";
 
 const Stage3D = lazy(() => import("./Stage3D"));
 
@@ -571,6 +571,8 @@ export default function App() {
             title: `${data.title || "生成器"}·视频`,
             prompt: data.prompt,
             videoUrl: res.video_url,
+            // 产物落盘状态随节点落库，供小白卡展示（无产物不写）
+            ...(res.artifact ? { artifact: res.artifact } : {}),
           });
           return { ok: true, message: res.message || "生成器已产出视频节点" };
         }
@@ -612,6 +614,8 @@ export default function App() {
         title: data.title || "生成器·图",
         prompt: data.prompt,
         imageUrl: urls[0],
+        // 产物落盘状态随节点落库，供小白卡展示（无产物不写）
+        ...(res.artifact ? { artifact: res.artifact } : {}),
       };
       addStudioNode("image", imgNode);
       // 叠卡写入刚加的选中节点
@@ -722,6 +726,10 @@ export default function App() {
       });
       if (res.ok && res.video_url) {
         setNodeVideo(node.id, res.video_url, data.posterUrl || data.firstFrameUrl);
+        // 产物落盘状态写回节点数据，供小白卡展示（无产物不写空对象）
+        if (res.artifact) {
+          useCanvasStore.getState().updateNodeData(node.id, { artifact: res.artifact });
+        }
         useCanvasStore.getState().reviewNode(node.id);
         return { ok: true, message: res.message || "视频生成成功" };
       }
@@ -766,6 +774,8 @@ export default function App() {
         patch.recommendation = rec;
       }
       if ((res as any).repair_plan) patch.repairPlan = (res as any).repair_plan;
+      // 产物落盘状态（后端 artifact 透传）：只写真实值，不造空对象
+      if (res.artifact) patch.artifact = res.artifact;
       if (Object.keys(patch).length) {
         useCanvasStore.getState().updateNodeData(node.id, patch);
       }
@@ -1047,24 +1057,8 @@ export default function App() {
     try {
       const { ok, message } = await generateForNode(targetNode, targetData, {
         signal: ctrl.signal,
-        onProgress: (job) => {
-          // 如实上报：progress 为 null 表示上游没有真实进度信号，
-          // 只显示阶段与已用时，绝不编造百分比（契约见 generationQueue.ts）
-          const secs = Math.round((job.elapsed_ms || 0) / 1000);
-          setStatus(
-            job.progress != null
-              ? `${job.stage_label} ${job.progress}%（已用时 ${secs}s）`
-              : `${job.stage_label} · 已用时 ${secs}s`,
-          );
-          if (job.progress != null) {
-            useCanvasStore.getState().updateNodeData(nodeId, { progress: job.progress });
-          }
-          // 9 态（nodeStatus.ts）：排队/后处理如实反映到卡片，不只换状态栏文字
-          const nextStatus = resolveStatus(job);
-          if (nextStatus === "queued" || nextStatus === "postprocess") {
-            useCanvasStore.getState().updateNodeData(nodeId, { status: nextStatus });
-          }
-        },
+        // 如实上报：progress=null 不编百分比；9 态只映 queued/postprocess（单节点/批量共用）
+        onProgress: (job) => applyNodeGenerationProgress(nodeId, job, setStatus),
       });
       if (!ok && message === "已取消") {
         // 用户主动中断：落 cancelled（不亮红、不残留错误），但不许折叠成 idle —— 否则看不出取消过
@@ -1148,18 +1142,15 @@ export default function App() {
     void runToHere();
   });
 
-  const onBatchGenerate = async () => {
-    const shots = nodes.filter((n) => {
-      const d = n.data as NodeData;
-      return d.kind === "shot" || d.kind === "image" || d.kind === "video";
-    });
+  const onBatchGenerate = async (targetIds?: Set<string>) => {
+    const shots = generatableTargets(nodes, targetIds);
     if (!shots.length) {
       setStatus("没有可生成的镜头/图/视频节点");
       return;
     }
     shots.forEach((n) => {
       useCanvasStore.getState().updateNodeData(n.id, {
-        status: "generating",
+        status: "queued",
         progress: 0,
         errorMessage: "",
       });
@@ -1172,6 +1163,15 @@ export default function App() {
     let skipped = 0;
     for (let i = 0; i < shots.length; i++) {
       if (batchAbortRef.current) {
+        // 还没轮到、仍是 queued 的节点落 cancelled，不许留在排队态冒充「还在跑」
+        for (const pending of shots.slice(i)) {
+          const live = useCanvasStore.getState().nodes.find((x) => x.id === pending.id);
+          if ((live?.data as { status?: string } | undefined)?.status === "queued") {
+            useCanvasStore.getState().updateNodeData(pending.id, {
+              status: "cancelled", progress: 0, errorMessage: "",
+            });
+          }
+        }
         setStatus(`批量已中断：完成 ${ok}/${shots.length}`);
         break;
       }
@@ -1196,7 +1196,10 @@ export default function App() {
         progress: 0, // 批量序号不是进度：真值只来自上游（generationQueue.ts 契约）
       });
       try {
-        const res = await generateForNode(n, d, { signal: batchCtrl.signal });
+        const res = await generateForNode(n, d, {
+          signal: batchCtrl.signal,
+          onProgress: (job) => applyNodeGenerationProgress(n.id, job, setStatus),
+        });
         if (res.ok) {
           ok += 1;
           useCanvasStore.getState().updateNodeData(n.id, {

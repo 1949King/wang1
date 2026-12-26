@@ -280,8 +280,11 @@ def execute_node(
                 return {"ok": False, "error": "生图返回非字典"}
             if not res.get("ok"):
                 return {"ok": False, "error": str(res.get("message") or "生图失败")}
+            image_url = res.get("image_url") or res.get("url") or res.get("image_data_url")
+            if not image_url:
+                return {"ok": False, "error": "生图未返回可用产物"}
             return {"ok": True, "output": {
-                "image_url": res.get("image_url") or res.get("url") or "",
+                "image_url": image_url,
                 "seed": res.get("seed"), "seed_sent": res.get("seed_sent"),
             }}
 

@@ -493,12 +493,16 @@ class BatchTaskManager:
         max_attempts = task.max_retries + 1
         
         for attempt in range(max_attempts):
+            if task.status == TaskStatus.CANCELLED:
+                return
             try:
                 self._execute_task(task)
                 return  # 成功
             except Exception as e:
                 task.retry_count = attempt + 1
                 if attempt < max_attempts - 1:
+                    if task.status == TaskStatus.CANCELLED:
+                        return
                     logger.info(f"🔄 T-3 重试 {task.name} (第{task.retry_count}次, {task.retry_delay}s后)")
                     time.sleep(task.retry_delay)
                     task.status = TaskStatus.RUNNING  # 重置状态准备重试
@@ -522,6 +526,8 @@ class BatchTaskManager:
         
         try:
             result = processor(task.params, progress_callback)
+            if task.status == TaskStatus.CANCELLED:
+                return
 
             # 修复：此前只要 processor 不抛异常就一律标 COMPLETED，
             # 但 tasks_module.py 里几个处理器（剪辑/AI生成/导出/转码）在缺视频
@@ -572,7 +578,7 @@ class BatchTaskManager:
                 
                 # 取消所有待处理任务
                 for task in queue.tasks:
-                    if task.status == TaskStatus.PENDING:
+                    if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
                         task.status = TaskStatus.CANCELLED
                 
                 logger.info(f"⏹️ 取消队列: {queue_id}")

@@ -6,7 +6,8 @@
  * 当前本地/云端可用性 + 「试算视频双路」（调执行层计划，不执行生成）。
  *
  * 纪律：
- *   · 只读写已有的 /host/execution-status 与 /host/execution-bias，**不新增端点**；
+ *   · 算力滑块只读写已有的 /host/execution-status 与 /host/execution-bias；
+ *   · 模型能力表走 /host/model-capabilities、候选路由走 /host/model-route（均只读，不触发生成）；
  *   · 后端离线时静默降级（胶囊仍可点，保存/试算如实报错），不拖垮画布；
  *   · 样式内联在组件里（styles.css 属冻结区，不动它）。
  */
@@ -14,6 +15,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { BRIDGE, authHeaders } from "./bridge";
 import { biasModeHint, biasModeLabel } from "./executionBias";
+import ModelCapabilityPanel from "./ModelCapabilityPanel";
 
 type ExecStatus = {
   bias?: number;
@@ -210,6 +212,7 @@ export default function ExecutionBiasChip({ embedded = false }: { embedded?: boo
               {plan.reasons && plan.reasons.length ? "（" + plan.reasons[plan.reasons.length - 1] + "）" : ""}
             </div>
           ) : null}
+          <ModelCapabilityPanel bias={bias} />
           {msg ? <div className="exec-chip__msg">{msg}</div> : null}
         </div>
       ) : null}

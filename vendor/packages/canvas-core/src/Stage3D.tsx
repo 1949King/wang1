@@ -84,7 +84,7 @@ import { CameraRecorder } from "./cameraRecorder";
 import { disposeObject3D, isWorldVisible, readRenderTargetToDataURL } from "./stage3dGlUtils";
 import { Stage3dCastPanel, useStage3dCast } from "./stage3dCast";
 import { useStage3dLighting } from "./stage3dLighting";
-import { Stage3dModelLibraryPanel, buildModelActor, useStage3dModelLibrary, MODEL_BY_ID, PARAMETRIC_RECT_IDS } from "./stage3dModelLibrary";
+import { Stage3dModelLibraryPanel, buildModelActor, convertActorToLibraryModel, useStage3dModelLibrary, MODEL_BY_ID } from "./stage3dModelLibrary";
 import { makeProp } from "./stage3dPropFactory";
 import { Stage3dSceneIOSection, useStage3dSceneIO } from "./stage3dSceneIO";
 import CommandPalette, { isTypingTarget, type CommandItem } from "./CommandPalette";
@@ -116,6 +116,8 @@ export type StageActor = {
     shape: "smooth" | "polyline";
     speed: "uniform" | "soft" | "custom";
     playing: boolean;
+    /** 默认 true（历史行为）；false 时到终点停住 */
+    loop?: boolean;
     /** 播放进度 0~1 */
     progress?: number;
   };
@@ -1208,7 +1210,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
           const speedMul = route.speed === "soft" ? 0.5 : route.speed === "custom" ? 1.5 : 1;
           const prevProg = routeProgressRef.current.get(actor.id) ?? 0;
           const prog = prevProg + 0.0015 * speedMul;
-          const p = prog >= 1 ? 0 : prog; // 循环
+          const p = prog >= 1 ? (route.loop === false ? 1 : 0) : prog; // 默认循环；loop=false 停在终点
           routeProgressRef.current.set(actor.id, p);
           const segT = p * Math.max(pts.length - 1, 1);
           const i = Math.min(Math.floor(segT), pts.length - 2);
@@ -2088,10 +2090,13 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
     undoRef.current = actors;
   };
 
+  // D1：节点内预览帧通道。capture/renderFrame 定义在下面，用 ref 做后向引用，避免 TDZ。
+  const capturePreviewRef = useRef<((maxWidth: number) => string | null) | null>(null);
+
   // 缺口①「角色库 → 3D 导演台」消费端。必须放在 pushUndo 之后（它是 const，放前面会 TDZ）。
   useStage3dCast({ actors, setActors, setSelectedId, setSceneMode, onStatus, pushUndo });
   useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo });
-  useStage3dSceneIO({ actors, cameras, fov, aspect, activeCamId, lightPreset, groundPreset, poseTracks, setActors, setCameras, setFov, setAspect, setActiveCamId, setLightPreset, setGroundPreset, setPoseTracks, setSelectedId, onStatus, pushUndo });
+  useStage3dSceneIO({ actors, cameras, fov, aspect, activeCamId, lightPreset, groundPreset, envEquirect, poseTracks, setActors, setCameras, setFov, setAspect, setActiveCamId, setLightPreset, setGroundPreset, setEnvEquirect, setPoseTracks, setSelectedId, onStatus, pushUndo, capturePreview: (maxWidth) => (capturePreviewRef.current ? capturePreviewRef.current(maxWidth) : null) });
 
   // 24 位灯位 → 3D 灯光消费端（2026-10-12）。与上一行同族通道；只在 seq 变化时应用，
   // 故首次 render 的 apiRef.current=null 无害（用户点灯位时场景必已初始化）。
@@ -2138,17 +2143,15 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
 
   const swapLibraryModel = (modelId: string) => {
     const a = actors.find((x) => x.id === selectedId);
-    const spec = MODEL_BY_ID.get(modelId);
-    if (!a || a.kind !== "model" || !spec) { onStatus("请先在场景里选中一个模型库实例"); return; }
+    const next = a ? convertActorToLibraryModel(a, modelId) : null;
+    if (!a || !next) { onStatus("请先在场景里选中一个角色、道具或模型实例"); return; }
+    const spec = MODEL_BY_ID.get(modelId)!;
+    const converted = a.kind !== "model";
     pushUndo();
-    setActors((prev) => prev.map((x) => x.id === a.id ? {
-      ...x,
-      modelId: spec.id,
-      assetId: `model:${spec.id}`,
-      color: spec.color,
-      dims: PARAMETRIC_RECT_IDS.has(spec.id) ? a.dims : undefined,
-    } : x));
-    onStatus(`已换资产为「${spec.name}」· 保留位置 / 旋转 / 缩放`);
+    setActors((prev) => prev.map((x) => (x.id === a.id ? next : x)));
+    onStatus(converted
+      ? `已将「${a.name}」换资产为「${spec.name}」· 保留位置 / 旋转 / 缩放`
+      : `已换资产为「${spec.name}」· 保留位置 / 旋转 / 缩放`);
   };
 
   const duplicateSelectedActor = () => {
@@ -2319,11 +2322,13 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
     onStatus(`已保存 ${cam.name}`);
   };
 
-  const capture = (camOverride?: StageCamera | null) => {
+  /** 渲染一帧到离屏 RT 并返回 data URL；maxWidth 用于节点预览缩略图（D1）。 */
+  const renderFrame = (camOverride?: StageCamera | null, maxWidth?: number): string | null => {
     const api = apiRef.current;
-    if (!api) return;
+    if (!api) return null;
     const cam = camOverride || (viewMode === "camera" ? activeCam : null);
-    const el = mountRef.current!;
+    const el = mountRef.current;
+    if (!el) return null;
     const w = el.clientWidth;
     const h = el.clientHeight;
     let rw = w;
@@ -2338,6 +2343,11 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         rw = w;
         rh = Math.round(w / target);
       }
+    }
+    if (maxWidth && maxWidth > 0 && rw > maxWidth) {
+      const k = maxWidth / rw;
+      rw = Math.max(1, Math.round(rw * k));
+      rh = Math.max(1, Math.round(rh * k));
     }
     const prevW = api.renderer.domElement.width;
     const prevH = api.renderer.domElement.height;
@@ -2376,6 +2386,13 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
       api.camera.lookAt(...activeCam.lookAt);
       api.camera.updateProjectionMatrix();
     }
+    return dataUrl;
+  };
+
+  const capture = (camOverride?: StageCamera | null) => {
+    const cam = camOverride || (viewMode === "camera" ? activeCam : null);
+    const dataUrl = renderFrame(camOverride);
+    if (!dataUrl) return;
     const camFov = cam?.fov || activeCam?.fov || fov;
     const camShotSize = cam?.shotSize || activeCam?.shotSize || "中景";
     onCapture(dataUrl, {
@@ -2387,6 +2404,11 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
       aperture: 2.8,
     });
   };
+
+  // D1：把「抓一帧」暴露给节点内预览通道。无依赖数组 = 每次渲染刷新最新闭包。
+  useEffect(() => {
+    capturePreviewRef.current = (maxWidth) => renderFrame(viewMode === "camera" ? activeCam : null, maxWidth);
+  });
 
   const captureAllCams = () => {
     if (!cameras.length) {
@@ -2952,7 +2974,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
     setActors((prev) =>
       prev.map((a) =>
         a.id === actor.id
-          ? { ...a, route: { points: [...existing, pt], shape: routeShape, speed: routeSpeed, playing: a.route?.playing ?? false } }
+          ? { ...a, route: { points: [...existing, pt], shape: routeShape, speed: routeSpeed, playing: a.route?.playing ?? false, loop: a.route?.loop !== false } }
           : a,
       ),
     );
@@ -2974,6 +2996,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
       return;
     }
     const playing = !actor.route.playing;
+    if (playing) routeProgressRef.current.delete(actor.id);
     setActors((prev) =>
       prev.map((a) => (a.id === selectedId ? { ...a, route: { ...a.route!, playing } } : a)),
     );
@@ -3826,7 +3849,7 @@ export default function Stage3D({ onCapture, onCaptureActorViews, onExportFirstL
         <div className="stage3d-title">3D 导演台</div>
         {railTab === "model" ? (
           <>
-            <Stage3dModelLibraryPanel onAdd={addLibraryModel} selectedModel={selected?.kind === "model" ? selected : null} onSwap={swapLibraryModel} />
+            <Stage3dModelLibraryPanel onAdd={addLibraryModel} selectedModel={selected ?? null} onSwap={swapLibraryModel} />
             <Stage3dSceneIOSection />
           </>
         ) : null}

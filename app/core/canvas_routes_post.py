@@ -319,6 +319,11 @@ class CanvasPostRoutesMixin:
         else:
             interp = bool(cs._BRIDGE_PREFS.get("enable_interpolation"))
         path = str(data.get("path") or "")
+        # 画布本地引用先归一成 inbox 真路径：资产落账与入轨读同一路径
+        from app.core.canvas_bridge import _resolve_inbox_reference
+        path = _resolve_inbox_reference(path)
+        if path:
+            data["path"] = path
         # ── 资产中间表示（刀2 · 2026-10-23）─────────────────────────────
         # 产物此前只有 6 个程序性字段（无身份/无版本/血缘只 4/6 键）。这里在**入轨
         # 之前**先落一条 AssetNode，让「同一角色跨镜复用有唯一来源」成立；落账失败
@@ -342,6 +347,7 @@ class CanvasPostRoutesMixin:
             duration_sec=float(data.get("duration_sec") or 0),
             canvas_node_id=str(data.get("canvas_node_id") or data.get("node_id") or ""),
             canvas_kind=str(data.get("canvas_kind") or data.get("kind") or ""),
+            shot_number=data.get("shot_number"),
             # 生成参数血缘块：JSON 体直传（非 dict / 空 ⇒ None，零行为变化）
             generation=(data.get("generation")
                         if isinstance(data.get("generation"), dict) and data.get("generation")

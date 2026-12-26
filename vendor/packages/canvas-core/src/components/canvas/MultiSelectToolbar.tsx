@@ -2,12 +2,13 @@
  * MultiSelectToolbar — 多选工具栏（tenney95 风格融合）
  *
  * 选中 ≥2 个节点时悬浮在选中区域上方，支持：
- * - 批量生成（onGenerate）
+ * - 批量生成（onBatchGenerate，只跑选中的节点）
  * - 复制节点
  * - 6 种对齐（左/中/右/上/中/下）
  * - 2 种分布（横/纵）
  */
-import { memo, useMemo, useCallback, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
+import { useReactFlow, useViewport } from "@xyflow/react";
 import { useCanvasStore } from "../../store";
 
 type AlignKey = "left" | "center" | "right" | "top" | "middle" | "bottom";
@@ -34,15 +35,20 @@ const DISTRIBUTE_ACTIONS: ActionItem[] = [
 ];
 
 interface Props {
-  onGenerate?: () => void;
+  /** 批量生成：只生成传入的选中节点；queued/progress/终态由 App.onBatchGenerate 统一负责。 */
+  onBatchGenerate?: (targetIds?: Set<string>) => void | Promise<void>;
 }
 
-function MultiSelectToolbar({ onGenerate }: Props) {
+function MultiSelectToolbar({ onBatchGenerate }: Props) {
   const selectedId = useCanvasStore((s) => s.selectedId);
   const nodes = useCanvasStore((s) => s.nodes);
   const alignSelected = useCanvasStore((s) => s.alignSelected);
   const copySelected = useCanvasStore((s) => s.copySelected);
   const setStatus = useCanvasStore((s) => s.setStatus);
+
+  // 必须渲染在 <ReactFlow> 内：flowToScreenPosition 用真实视口，useViewport 让平移/缩放时重算。
+  const viewport = useViewport();
+  const { flowToScreenPosition } = useReactFlow();
 
   // 选中节点（包括 selected 标记和 selectedId）
   const selectedNodeIds = useMemo(() => {
@@ -54,7 +60,7 @@ function MultiSelectToolbar({ onGenerate }: Props) {
   const selectedCount = selectedNodeIds.size;
   const [batchRunning, setBatchRunning] = useState(false);
 
-  // 计算工具栏位置（选中区域上方居中）
+  // 计算工具栏位置：选中区域上方居中 → 世界坐标转浏览器视口坐标
   const toolbarPos = useMemo(() => {
     if (selectedCount < 2) return null;
     const sel = nodes.filter((n) => selectedNodeIds.has(n.id));
@@ -67,20 +73,35 @@ function MultiSelectToolbar({ onGenerate }: Props) {
       if (node.position.x + w > maxX) maxX = node.position.x + w;
       if (node.position.y + h > maxY) maxY = node.position.y + h;
     }
-    // 转换为屏幕坐标
-    const centerX = (minX + maxX) / 2;
-    return { x: centerX, y: minY };
-  }, [selectedNodeIds, selectedCount, nodes]);
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+    const point = flowToScreenPosition({ x: (minX + maxX) / 2, y: minY });
+    return { x: point.x, y: point.y };
+  }, [
+    selectedNodeIds,
+    selectedCount,
+    nodes,
+    flowToScreenPosition,
+    viewport.x,
+    viewport.y,
+    viewport.zoom,
+  ]);
 
-  // 批量生成
-  const handleBatchGenerate = useCallback(() => {
-    if (onGenerate) {
-      onGenerate();
-      setStatus(`批量生成 ${selectedCount} 个节点`);
-    } else {
-      setStatus("请先关联生成回调");
+  // 批量生成：按钮运行态覆盖整段异步任务（失败/取消也归位），只把选中节点交给 App
+  const handleBatchGenerate = useCallback(async () => {
+    if (!onBatchGenerate) {
+      setStatus("请先关联批量生成回调");
+      return;
     }
-  }, [onGenerate, selectedCount, setStatus]);
+    if (batchRunning) return;
+    setBatchRunning(true);
+    try {
+      await onBatchGenerate(new Set(selectedNodeIds));
+    } catch (e) {
+      setStatus(`批量生成异常：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBatchRunning(false);
+    }
+  }, [onBatchGenerate, batchRunning, selectedNodeIds, setStatus]);
 
   // 复制
   const handleCopy = useCallback(() => {
@@ -96,13 +117,14 @@ function MultiSelectToolbar({ onGenerate }: Props) {
       style={{
         left: toolbarPos.x,
         top: toolbarPos.y,
+        position: "fixed",
       }}
     >
       {/* 批量生成 */}
       <button
         type="button"
         className="multi-select-btn multi-select-btn-primary"
-        title="批量生成"
+        title="批量生成选中的节点"
         disabled={batchRunning}
         onClick={handleBatchGenerate}
       >

@@ -21,12 +21,50 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTabWidget, QListWidget, QListWidgetItem, QMenu,
 )
-from PySide6.QtCore import Qt, QMimeData, QUrl
+from PySide6.QtCore import Qt, QMimeData, QUrl, QThread, Signal
 from PySide6.QtGui import QDrag
 
 from .base_module import BaseModule
 
 logger = logging.getLogger("AI短剧编辑器.materials")
+
+
+class _BatchImportWorker(QThread):
+    """批量导入工作线程。
+
+    把逐个文件的探测（ffprobe/缩略图）与落库移出主线程，避免大批量导入时
+    界面卡死；进度通过信号回到主线程更新，Qt 控件只在主线程触碰。
+    """
+
+    progress = Signal(int, int, str)      # 已完成数, 总数, 当前文件名
+    finished_all = Signal(int, int, list)  # 成功数, 失败数, 失败原因列表
+
+    def __init__(self, manager, paths, parent=None):
+        super().__init__(parent)
+        self._manager = manager
+        self._paths = list(paths)
+
+    def run(self):
+        ok = 0
+        failed = 0
+        errors = []
+        total = len(self._paths)
+        for index, path in enumerate(self._paths, 1):
+            if self.isInterruptionRequested():
+                break
+            name = os.path.basename(path)
+            try:
+                if self._manager.import_asset(path) is not None:
+                    ok += 1
+                else:
+                    failed += 1
+                    errors.append(f"{name}: 不支持的类型或文件不存在")
+            except Exception as exc:
+                failed += 1
+                errors.append(f"{name}: {exc}")
+                logger.warning(f"导入素材失败 ({name}): {exc}")
+            self.progress.emit(index, total, name)
+        self.finished_all.emit(ok, failed, errors)
 
 
 class _DraggableAssetList(QListWidget):
@@ -132,6 +170,23 @@ class MaterialsModule(BaseModule):
         """)
         import_btn.clicked.connect(self._import_local_assets)
         tip_row.addWidget(import_btn)
+
+        # 缺失素材检查入口：扫描已登记素材里文件已丢失/路径为空的条目
+        self._missing_check_btn = QPushButton("🔍 检查缺失素材")
+        self._missing_check_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2a2a2a;
+                color: #cccccc;
+                border: 1px solid #333333;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-size: 13px;
+            }
+            QPushButton:hover { background-color: #3a3a3a; color: #ffffff; }
+            QPushButton:disabled { color: #666666; }
+        """)
+        self._missing_check_btn.clicked.connect(self._check_missing_assets)
+        tip_row.addWidget(self._missing_check_btn)
         layout.addLayout(tip_row)
 
         tag_layout = QHBoxLayout()
@@ -283,10 +338,22 @@ class MaterialsModule(BaseModule):
                     for asset in assets[:100]:
                         size_mb = asset.size / (1024 * 1024)
                         size_str = f"{size_mb:.1f}MB" if size_mb >= 1 else f"{asset.size / 1024:.0f}KB"
-                        info = f"{asset.name} ({size_str})"
+                        # 元信息展示：分辨率与时长（LocalAssetManager 导入时已探测，此处只呈现）
+                        resolution = str(getattr(asset, "resolution", "") or "")
+                        duration = float(getattr(asset, "duration", 0.0) or 0.0)
+                        duration_str = (f"{int(duration // 60):02d}:{int(duration % 60):02d}"
+                                        if duration > 0 else "")
+                        meta_bits = [x for x in (resolution, duration_str) if x]
+                        meta = f" · {' · '.join(meta_bits)}" if meta_bits else ""
+                        info = f"{asset.name} ({size_str}{meta})"
                         item = QListWidgetItem(info)
                         item.setData(Qt.ItemDataRole.UserRole, asset.path)
-                        item.setToolTip(f"拖拽或右键添加到时间线\n{asset.path}")
+                        item.setToolTip(
+                            f"拖拽或右键添加到时间线\n"
+                            f"分辨率: {resolution or '未知'}\n"
+                            f"时长: {duration_str or '未知'}\n"
+                            f"大小: {size_str}\n{asset.path}"
+                        )
                         list_widget.addItem(item)
                 if list_widget.count() == 0:
                     list_widget.addItem("（暂无素材，点击「导入本地素材」添加）")
@@ -359,33 +426,157 @@ class MaterialsModule(BaseModule):
             return
 
         if self._local_asset_mgr:
-            imported = 0
-            failed = 0
-            for f in files:
-                try:
-                    result = self._local_asset_mgr.import_asset(f)
-                    if result is not None:
-                        imported += 1
-                    else:
-                        failed += 1
-                        logger.warning(f"导入素材失败 ({os.path.basename(f)}): 不支持的类型或文件不存在")
-                except Exception as e:
-                    failed += 1
-                    logger.warning(f"导入素材失败 ({os.path.basename(f)}): {e}")
-            if imported > 0:
-                msg = f"已导入 {imported} 个素材到本地库"
-                if failed:
-                    msg += f"（另有 {failed} 个失败）"
-                QMessageBox.information(self, "导入成功", msg)
-                self._refresh_local_tabs()
-            elif failed:
-                QMessageBox.warning(self, "导入失败", f"选中的 {failed} 个文件全部导入失败，详见日志")
+            self._begin_batch_import(files, "素材")
         else:
             for type_key, list_widget in self._local_tabs.items():
                 _, exts = self._local_type_names[type_key]
                 for f in files:
                     if any(f.lower().endswith(f".{e}") for e in exts):
                         list_widget.addItem(os.path.basename(f))
+
+    def _check_missing_assets(self):
+        """检查缺失素材：扫描已登记素材，弹窗展示缺失数量与前若干条名称+路径。"""
+        from PySide6.QtWidgets import QMessageBox, QApplication
+        if self._local_asset_mgr is None:
+            QMessageBox.warning(self, "无法检查", "本地素材管理器未就绪，无法检查缺失素材")
+            return
+        if getattr(self, "_missing_scan_running", False):
+            QMessageBox.information(self, "请稍候", "正在检查缺失素材，请等本次扫描完成")
+            return
+
+        self._missing_scan_running = True
+        button = getattr(self, "_missing_check_btn", None)
+        if button is not None:
+            button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            missing = self._local_asset_mgr.find_missing_assets()
+        except Exception as e:
+            logger.error(f"检查缺失素材失败: {e}")
+            QMessageBox.warning(self, "检查失败", f"检查缺失素材时出错：{e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._missing_scan_running = False
+            if button is not None:
+                button.setEnabled(True)
+
+        if not missing:
+            QMessageBox.information(self, "检查完成", "未发现缺失素材")
+            return
+
+        # 只展示前若干条，避免弹窗被上百条路径撑爆
+        lines = [f"发现 {len(missing)} 个缺失素材：", ""]
+        for index, item in enumerate(missing[:10], 1):
+            path = str(item.get("path") or "").strip() or "（空路径）"
+            lines.append(f"{index}. {item.get('name') or '未命名'}\n    {path}")
+        if len(missing) > 10:
+            lines.append(f"… 另有 {len(missing) - 10} 个缺失条目，详见日志")
+        logger.warning(f"检测到缺失素材 {len(missing)} 个")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("缺失素材")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("\n".join(lines))
+        relink_btn = box.addButton("批量重新定位…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is relink_btn:
+            self._relink_missing_assets()
+
+    def _relink_missing_assets(self):
+        """选根目录 → 递归匹配同名文件 → 批量修复路径 → 弹结果并刷新素材列表。"""
+        from PySide6.QtWidgets import QFileDialog, QMessageBox, QApplication
+        if self._local_asset_mgr is None:
+            QMessageBox.warning(self, "无法定位", "本地素材管理器未就绪，无法批量重新定位")
+            return
+        if getattr(self, "_missing_relink_running", False):
+            QMessageBox.information(self, "请稍候", "上一次批量重新定位还在执行，请稍候")
+            return
+
+        root_dir = QFileDialog.getExistingDirectory(
+            self, "选择素材所在根目录（将递归查找同名文件）")
+        if not root_dir:
+            return
+
+        self._missing_relink_running = True
+        button = getattr(self, "_missing_check_btn", None)
+        if button is not None:
+            button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = self._local_asset_mgr.relink_assets(root_dir)
+        except Exception as e:
+            logger.error(f"批量重新定位素材失败: {e}")
+            QMessageBox.warning(self, "重新定位失败", f"批量重新定位素材时出错：{e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._missing_relink_running = False
+            if button is not None:
+                button.setEnabled(True)
+
+        relinked = int(result.get("relinked", 0) or 0)
+        still_missing = int(result.get("still_missing", 0) or 0)
+        message = f"重新关联 {relinked} 个素材；仍缺失 {still_missing} 个"
+        ambiguous = [d for d in result.get("detail", []) if d.get("ambiguous")]
+        if ambiguous:
+            lines = [f"{d.get('name') or '未命名'} ← {d.get('new_path')}" for d in ambiguous[:5]]
+            message += (f"\n\n其中 {len(ambiguous)} 个存在同名歧义，已取第一个匹配：\n"
+                        + "\n".join(lines))
+        self._refresh_local_tabs()
+        QMessageBox.information(self, "重新定位结果", message)
+
+    def _begin_batch_import(self, paths, source_label: str = "素材"):
+        """启动后台批量导入（进度对话框 + 防重复触发）。"""
+        from PySide6.QtWidgets import QMessageBox, QProgressDialog
+        if getattr(self, "_import_running", False):
+            QMessageBox.information(self, "请稍候", "上一批素材还在导入中，请等待完成")
+            return
+        if not paths:
+            return
+        self._import_running = True
+        self._import_label = source_label
+        self._import_thread = _BatchImportWorker(self._local_asset_mgr, paths, self)
+        dialog = QProgressDialog("正在导入素材…", "取消", 0, len(paths), self)
+        dialog.setWindowTitle("导入素材")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(300)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        self._import_progress = dialog
+        self._import_thread.progress.connect(self._on_import_progress)
+        self._import_thread.finished_all.connect(self._on_import_done)
+        dialog.canceled.connect(self._import_thread.requestInterruption)
+        self._import_thread.start()
+
+    def _on_import_progress(self, done: int, total: int, name: str):
+        """子线程进度 → 主线程对话框（Qt 控件只在主线程更新）。"""
+        dialog = getattr(self, "_import_progress", None)
+        if dialog is None:
+            return
+        dialog.setMaximum(total)
+        dialog.setValue(done)
+        dialog.setLabelText(f"正在导入 {name}（{done}/{total}）")
+
+    def _on_import_done(self, imported: int, failed: int, errors: list):
+        """导入结束：关闭进度、给出真实结果、刷新列表。"""
+        from PySide6.QtWidgets import QMessageBox
+        self._import_running = False
+        dialog = getattr(self, "_import_progress", None)
+        if dialog is not None:
+            dialog.close()
+            self._import_progress = None
+        label = getattr(self, "_import_label", "素材")
+        if imported > 0:
+            msg = f"已导入 {imported} 个{label}到本地库"
+            if failed:
+                msg += f"（另有 {failed} 个失败）"
+            QMessageBox.information(self, "导入完成", msg)
+            self._refresh_local_tabs()
+        elif failed:
+            detail = "\n".join(errors[:5]) if errors else "详见日志"
+            QMessageBox.warning(self, "导入失败", f"{failed} 个文件全部导入失败：\n{detail}")
 
     def _browse_local_folder(self, type_key: str):
         """浏览文件夹，批量导入素材到指定类型"""
@@ -395,35 +586,21 @@ class MaterialsModule(BaseModule):
             return
 
         _, exts = self._local_type_names[type_key]
-        imported = 0
-        failed = 0
+        matched = []
         for root, _, files in os.walk(folder):
             for f in files:
                 if any(f.lower().endswith(f".{e}") for e in exts):
-                    full_path = os.path.join(root, f)
-                    try:
-                        if self._local_asset_mgr:
-                            result = self._local_asset_mgr.import_asset(full_path)
-                            if result is not None:
-                                imported += 1
-                            else:
-                                failed += 1
-                        else:
-                            imported += 1
-                    except Exception as e:
-                        failed += 1
-                        logger.debug(f"导入素材失败 ({f}): {e}")
-
-        if imported > 0:
-            msg = f"从文件夹中导入了 {imported} 个素材"
-            if failed:
-                msg += f"（另有 {failed} 个导入失败，详见日志）"
-            QMessageBox.information(self, "文件夹导入", msg)
-            self._refresh_local_tabs()
-        elif failed:
-            QMessageBox.warning(self, "导入失败", f"找到 {failed} 个匹配文件，但全部导入失败，详见日志")
-        else:
+                    matched.append(os.path.join(root, f))
+        if not matched:
             QMessageBox.information(self, "提示", "所选文件夹中没有找到匹配类型的素材文件")
+            return
+        if self._local_asset_mgr:
+            self._begin_batch_import(matched, "素材")
+        else:
+            list_widget = self._local_tabs.get(type_key)
+            if list_widget is not None:
+                for path in matched:
+                    list_widget.addItem(os.path.basename(path))
 
     def _on_local_item_double_clicked(self, item: QListWidgetItem):
         """双击本地素材 → 添加到时间线"""

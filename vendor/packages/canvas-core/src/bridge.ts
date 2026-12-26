@@ -2,7 +2,7 @@
 
 // 注意：与 generationQueue 存在「延迟引用」循环 import（双方模块顶层均不触碰对方绑定，
 // 仅在函数调用时使用），ESM 下安全。
-import { runGeneration, type AwaitOptions } from "./generationQueue";
+import { runGeneration, type AwaitOptions, type GenJob } from "./generationQueue";
 
 // 默认后端地址（兼容 Qt WebEngine 嵌入场景）；Tauri 模式下由
 // ensureTauriBridgeCredentials() 通过 invoke 拿到 Python 后端实际端口后覆盖。
@@ -245,6 +245,8 @@ export async function generateImageViaHost(opts: {
   preload_job_id?: string;
   /** 触发时人脸修复模型是否已就绪（true=可走 GFPGAN，false=本次暂时回退区域超分） */
   face_restore_ready?: boolean;
+  /** 产物落盘情况（任务终态回传，供节点写 node.data.artifact；旧任务无此字段） */
+  artifact?: GenJob["artifact"];
 }> {
   const count = Math.max(1, Math.min(4, opts.n || 1));
   if (count === 1) {
@@ -271,7 +273,7 @@ export async function generateImageViaHost(opts: {
         typeof opts.seed === "number" && Number.isFinite(opts.seed) && opts.seed > 0
           ? Math.floor(opts.seed)
           : null;
-      const { result } = await runGeneration(
+      const { job, result } = await runGeneration(
         "image",
         {
           prompt: opts.prompt,
@@ -293,6 +295,8 @@ export async function generateImageViaHost(opts: {
         },
       );
       data = result as typeof data;
+      // 产物落盘情况随结果透传（无产物时不写，避免给旧任务补空对象）
+      if (job.artifact) (data as { artifact?: GenJob["artifact"] }).artifact = job.artifact;
     } catch (e: any) {
       // runGeneration 约定：失败抛 Error(上游原文)，取消抛 DOMException(AbortError)
       if (e?.name === "AbortError") {
@@ -1065,10 +1069,12 @@ export async function generateVideoViaHost(opts: {
   postprocessing?: boolean;
   /** 后处理任务 id，前端据此轮询 /host/video-postprocess */
   postprocess_job_id?: string;
+  /** 产物落盘情况（任务终态回传，供节点写 node.data.artifact；旧任务无此字段） */
+  artifact?: GenJob["artifact"];
 }> {
   try {
     // 异步任务化（submit + 轮询等待）：白名单与旧同步端点逐键一致，保真搬运。
-    const { result } = await runGeneration(
+    const { job, result } = await runGeneration(
       "video",
       {
         prompt: opts.prompt,
@@ -1090,7 +1096,7 @@ export async function generateVideoViaHost(opts: {
         label: (opts.prompt || "").slice(0, 24),
       },
     );
-    return result as {
+    const out = result as {
       ok: boolean;
       message?: string;
       video_url?: string;
@@ -1102,7 +1108,11 @@ export async function generateVideoViaHost(opts: {
       reference_video_url?: string;
       postprocessing?: boolean;
       postprocess_job_id?: string;
+      artifact?: GenJob["artifact"];
     };
+    // 产物落盘情况随结果透传（无产物时不写，避免给旧任务补空对象）
+    if (job.artifact) out.artifact = job.artifact;
+    return out;
   } catch (e: any) {
     if (e?.name === "AbortError") {
       return { ok: false, message: "已取消" };
@@ -1772,6 +1782,8 @@ export async function sendBlobToEditor(
     title?: string;
     node_id?: string;
     kind?: string;
+    /** 分镜镜号（正整数，可选）——剪辑侧身份线按镜对账 */
+    shot_number?: number;
     /** 生成参数血缘块（prompt/model/seed/character_id…缺键不发） */
     generation?: Record<string, string | number>;
   },
@@ -1789,6 +1801,9 @@ export async function sendBlobToEditor(
   }
   if (opts?.node_id) q.set("node_id", opts.node_id);
   if (opts?.kind) q.set("kind", opts.kind);
+  if (opts?.shot_number && opts.shot_number > 0) {
+    q.set("shot_number", String(Math.trunc(opts.shot_number)));
+  }
   // 血缘块非空才发；后端 _handle_ingest 解析 generation_json 透传入轨载荷
   if (opts?.generation && Object.keys(opts.generation).length) {
     q.set("generation_json", JSON.stringify(opts.generation));

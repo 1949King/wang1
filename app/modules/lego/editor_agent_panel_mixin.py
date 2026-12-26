@@ -723,6 +723,9 @@ class EditorAgentPanelMixin:
 
         # 监听全链路暂停等待预览确认事件
         try:
+            from .editor_agent_runtime_mixin import _PipelineEventRelay
+            self._pipeline_event_relay = _PipelineEventRelay(self)
+            self._pipeline_event_relay.event_received.connect(self._dispatch_pipeline_event)
             self._event_bus.on(EventType.CUSTOM, self._on_pipeline_event)
         except Exception as e:
             logger.warning(f"[Agent] 全链路事件监听初始化失败: {e}")
@@ -2051,7 +2054,16 @@ class EditorAgentPanelMixin:
             cmd.extend(["-i", bgm_path])
 
         filter_complex = []
-        cmd.extend(["-filter_complex"])
+        def _has_audio(path: str) -> bool:
+            try:
+                p = _sp.run([ffmpeg.replace("ffmpeg", "ffprobe"), "-v", "error",
+                             "-select_streams", "a", "-show_entries", "stream=codec_type",
+                             "-of", "csv=p=0", path], capture_output=True, timeout=10,
+                            creationflags=0x08000000 if _sys.platform == "win32" else 0)
+                return b"audio" in p.stdout
+            except Exception:
+                return False
+        source_has_audio = _has_audio(input_path)
 
         # 字幕处理
         if subtitle_text:
@@ -2062,14 +2074,21 @@ class EditorAgentPanelMixin:
             video_stream = "[0:v]"
 
         # 音频处理（BGM 混音或原声）
-        if has_bgm:
+        if has_bgm and source_has_audio:
             filter_complex.append("[0:a][1:a]amix=inputs=2:duration=shortest[a]")
             audio_stream = "[a]"
-        else:
+        elif has_bgm:
+            audio_stream = "[1:a]"
+        elif source_has_audio:
             audio_stream = "[0:a]"
+        else:
+            audio_stream = ""
 
-        cmd.append(";".join(filter_complex))
-        cmd.extend(["-map", video_stream, "-map", audio_stream])
+        if filter_complex:
+            cmd.extend(["-filter_complex", ";".join(filter_complex)])
+        cmd.extend(["-map", video_stream])
+        if audio_stream:
+            cmd.extend(["-map", audio_stream])
 
         cmd.extend([
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
@@ -2247,9 +2266,9 @@ class EditorAgentPanelMixin:
             cmd.extend(["-map", _build_filter_parts._final_v])
             if _build_filter_parts._final_a:
                 cmd.extend(["-map", _build_filter_parts._final_a])
-            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", out_path])
             if _build_filter_parts._final_a or has_bgm:
                 cmd.extend(["-c:a", "aac"])
+            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", out_path])
 
             try:
                 proc = _sp.run(cmd, capture_output=True, timeout=600, creationflags=flags)
@@ -2279,4 +2298,3 @@ class EditorAgentPanelMixin:
         else:
             logger.warning("[pipeline] 精剪合成失败（无字幕也失败）")
         return result
-

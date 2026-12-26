@@ -653,13 +653,19 @@ class EditorUiBuilderMixin:
     # 抽取自 editor_module.py L1761-1852
     # ======================================================================
     def _create_left_panel(self) -> QWidget:
-        card = QFrame()
+        from app.modules.lego.import_drop_area import ImportDropCard
+
+        card = ImportDropCard()
         card.setStyleSheet("""
             QFrame#importCard {
                 background-color: #121212; border: 1px solid #252525; border-radius: 12px;
             }
+            QFrame#importCard[dragActive="true"] {
+                background-color: #152033; border: 1px solid #1e6bde;
+            }
         """)
         card.setObjectName("importCard")
+        card.files_dropped.connect(self._on_import_files_dropped)
         
         layout = QVBoxLayout(card)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -740,6 +746,7 @@ class EditorUiBuilderMixin:
             QListWidget::item:hover { background-color: #1a1a1a; color: #ffffff; }
         """)
         assets_list.addItems(["📹 视频素材", "🎵 音频素材", "🖼 图片素材", "📝 字幕素材"])
+        assets_list.setAcceptDrops(False)
         body_layout.addWidget(assets_list)
         
         layout.addWidget(body, 1)
@@ -939,6 +946,8 @@ class EditorUiBuilderMixin:
         self._timeline_widget.clip_trim_committed.connect(self._on_clip_trim_committed)
         self._timeline_widget.razor_cut_at.connect(self._on_razor_cut_at)
         self._timeline_widget.razor_mode_changed.connect(self._on_razor_mode_changed)
+        self._timeline_widget.preview_hovered.connect(self._on_timeline_preview_hovered)
+        self._timeline_widget.preview_hidden.connect(self._on_timeline_preview_hidden)
         self._timeline_widget._track_volume_changed_cb = self._on_timeline_track_volume
         # Esc：优先取消拖拽/trim，其次退出刀片（时间线焦点；不抢模态对话框）
         try:
@@ -1201,6 +1210,48 @@ class EditorUiBuilderMixin:
 
         self._char_list_layout.addStretch()
 
+    def _init_export_panel_from_current_format(self):
+        """导出参数面板首次构建：继承当前工程画幅，不强行套竖屏/横屏预设。"""
+        sf = getattr(self, "_sequence_format", None)
+        if sf is None:
+            return
+        platform = "默认"
+        mode = "自定义参数"
+        width, height = int(sf.width or 0), int(sf.height or 0)
+        if (width, height) == (1080, 1920):
+            platform, mode = "抖音", "漫剧竖屏快切"
+        elif (width, height) == (1920, 1080):
+            platform, mode = "B站", "B站横屏长视频"
+        elif height > width:
+            platform = "抖音"
+        elif width > height:
+            platform = "B站"
+        try:
+            controls = [
+                getattr(self, "_platform_var", None),
+                getattr(self, "_output_mode_var", None),
+            ]
+            for w in controls:
+                if w is not None:
+                    w.blockSignals(True)
+            try:
+                if getattr(self, "_platform_var", None) is not None:
+                    self._set_export_combo_text("_platform_var", platform)
+                if getattr(self, "_output_mode_var", None) is not None:
+                    self._set_export_combo_text("_output_mode_var", mode)
+            finally:
+                for w in controls:
+                    if w is not None:
+                        w.blockSignals(False)
+        except Exception as e:
+            logger.debug("导出面板继承当前画幅失败: %s", e)
+        self._apply_sequence_format_to_export_combos()
+        self._refresh_preview_aspect_badge()
+        try:
+            self._refresh_export_project_info()
+        except Exception as e:
+            logger.debug("导出面板项目信息刷新失败: %s", e)
+
     # ======================================================================
     # 抽取自 editor_module.py L6929-7114
     # ======================================================================
@@ -1339,7 +1390,7 @@ class EditorUiBuilderMixin:
         self._resolution_var.currentTextChanged.connect(self._on_export_aspect_or_resolution_changed)
         self._fit_mode_var.currentIndexChanged.connect(self._on_export_fit_mode_changed)
         self._format_var.currentTextChanged.connect(self._on_export_format_changed)
-        QTimer.singleShot(0, self._apply_manju_portrait_preset)
+        self._init_export_panel_from_current_format()
         l.addWidget(vo)
         
         au = self._sect("🔊 音频参数")
@@ -1390,4 +1441,3 @@ class EditorUiBuilderMixin:
         o.setContentsMargins(0, 0, 0, 0)
         o.addWidget(s)
         return t
-

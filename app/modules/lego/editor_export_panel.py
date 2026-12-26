@@ -75,12 +75,13 @@ class EditorExportPanelMixin:
             return False
         if len(clips) > 1:
             return True
+        # 单片段也可能有音频编辑（片段/轨道静音、独奏、轨音量、主音量、音量关键帧）：
+        # 漏判会走「直接转码原片」快路径，把原声当成成片导出。
+        from app.modules.lego.editor_export import has_audio_edits
+        if has_audio_edits(self, clips):
+            return True
         for clip in clips:
             if float(clip.get("start_time", 0) or 0) > 0.01:
-                return True
-            if abs(float(clip.get("volume", 1.0) or 1.0) - 1.0) > 0.01:
-                return True
-            if abs(float(clip.get("speed", 1.0) or 1.0) - 1.0) > 0.01:
                 return True
             if abs(float(clip.get("opacity", 1.0) or 1.0) - 1.0) > 0.01:
                 return True
@@ -112,10 +113,16 @@ class EditorExportPanelMixin:
                     return True
         clip = clips[0]
         src = clip.get("path")
+        from app.modules.lego.editor_preview_ux import is_proxy_path
+        if is_proxy_path(str(src or "")):
+            src = clip.get("original_path")
         dur = self._probe_video_duration(src) if src else 0.0
         in_p = float(clip.get("in_point", 0) or 0)
-        out_p = float(clip.get("out_point", dur) or dur)
-        return in_p > 0.01 or (dur > 0 and abs(out_p - dur) > 0.01)
+        out_value = clip.get("out_point")
+        out_p = float(dur if out_value is None else out_value)
+        return (out_value is not None and not out_p > in_p) or in_p > 0.01 or (
+            dur > 0 and abs(out_p - dur) > 0.01
+        )
 
     # ────────────── 导出辅助 thin wrapper（委托给 editor_export 模块） ──────────────
 
@@ -405,25 +412,15 @@ class EditorExportPanelMixin:
             # —— 关键修复：让工具栏的剪切/删除/复制粘贴真正作用到导出视频 ——
             # 若存在时间线编辑(多段/裁剪区间)，先按 in/out 裁剪拼接出已剪辑中间产物，
             # 再交给统一内核套用分辨率/平台等设置；否则走原始单文件逻辑。
-            # 刀7：单次取 store 快照供 video_srcs/source_clip_path 共用
-            # （锁内浅拷 list、元素仍是 live dict 引用，与旧直读字段级等价）
+            from app.modules.lego.editor_export import is_export_video_clip, resolve_export_video_source
+
             export_clips = self._timeline_store.snapshot()
-            video_srcs = [
-                c for c in export_clips
-                if c.get("path") and os.path.exists(c.get("path"))
-                and not self._is_export_audio_clip(c)
-            ]
-            source_clip_path = (video_srcs[0]["path"] if video_srcs
-                                else export_clips[0].get("path", ""))
-            if not source_clip_path:
-                QMessageBox.warning(self, "导出失败", "没有可导出的视频片段")
-                return
 
             # ── 先让用户选导出位置与格式（含时间线互操作格式）──
             # 放在拼接/转码之前：若选的是 OTIO/EDL/FCPXML，直接导出时间线文档，
             # 省掉整条 ffmpeg 拼接渲染（秒级完成）。
             from PySide6.QtWidgets import QFileDialog
-            base_name = os.path.basename(source_clip_path)
+            base_name = os.path.basename(str(next(iter(export_clips), {}).get("path") or "时间线"))
             kernel_prefix = "Pro" if self._kernel_mode == "pro" else "Fast"
             default_name = f"[{kernel_prefix}]_{os.path.splitext(base_name)[0]}.{format}"
             _format_filters = {
@@ -454,11 +451,55 @@ class EditorExportPanelMixin:
                 from app.core.interchange.editor_timeline_bridge import (
                     is_timeline_extension,
                 )
+            except Exception as _ie:
+                logger.debug("时间线导出判定失败: %s", _ie)
+            else:
                 if is_timeline_extension(save_path):
                     self._export_timeline_document(save_path, resolution, fps)
                     return
-            except Exception as _ie:
-                logger.debug("时间线导出判定失败: %s", _ie)
+
+            # 文档型导出可以保留断开的素材引用；成片不可跳过视频片段。
+            from app.core.export_preflight import run_preflight
+
+            preflight_clips = []
+            blocking = []
+            source_clip_path = ""
+            for clip in self._timeline_store.snapshot():
+                if is_export_video_clip(self, clip):
+                    try:
+                        path = resolve_export_video_source(clip)
+                    except RuntimeError as exc:
+                        blocking.append(str(exc))
+                        continue
+                    preflight_clips.append(dict(clip, type="video", path=path))
+                    source_clip_path = source_clip_path or path
+                else:
+                    preflight_clips.append(dict(clip, type="audio" if self._is_export_audio_clip(clip) else "subtitle"))
+            _pf = run_preflight(preflight_clips)
+            blocking.extend(_pf["blocking"])
+            if blocking or not source_clip_path:
+                self._notify_edit("导出失败：视频素材检查未通过")
+                detail = "\n".join(f"· {x}" for x in blocking[:8])
+                if len(blocking) > 8:
+                    detail += f"\n… 另有 {len(blocking) - 8} 项"
+                QMessageBox.warning(self, "导出失败", detail or "没有可导出的视频片段")
+                return
+            if _pf["warnings"]:
+                _detail = "\n".join(f"· {x}" for x in _pf["warnings"][:8])
+                if len(_pf["warnings"]) > 8:
+                    _detail += f"\n… 另有 {len(_pf['warnings']) - 8} 项"
+                _box = QMessageBox(self)
+                _box.setWindowTitle("导出前检查")
+                _box.setIcon(QMessageBox.Warning)
+                _box.setText(_detail)
+                _box.setInformativeText("是否继续导出？")
+                _cancel_btn = _box.addButton("取消", QMessageBox.RejectRole)
+                _go_btn = _box.addButton("仍然导出", QMessageBox.AcceptRole)
+                _box.setDefaultButton(_cancel_btn)
+                _box.exec()
+                if _box.clickedButton() is not _go_btn:
+                    self._notify_edit("导出已取消（导出前检查未通过）")
+                    return
             # 确保扩展名与用户选择的格式一致
             if not save_path.lower().endswith(f".{format}"):
                 save_path = os.path.splitext(save_path)[0] + f".{format}"
@@ -490,34 +531,31 @@ class EditorExportPanelMixin:
                         tempfile.gettempdir(), f"sgxj_edited_{int(time.time() * 1000)}.mp4")
                     self._notify_edit("导出：拼接时间线…")
                     built = self._build_edited_video(edited_temp_path)
-                    if not built:
-                        # 仅音频/叠轨编辑：复制源片再混轨
-                        import shutil as _sh
-                        if video_srcs and (
-                            self._collect_export_audio_clips()
-                            or self._collect_export_overlay_clips(
-                                min(int(c.get("track", 0) or 0) for c in video_srcs)
-                            )
-                        ):
-                            _sh.copy2(video_srcs[0]["path"], edited_temp_path)
-                            built = os.path.exists(edited_temp_path)
-                    if built:
-                        try:
-                            from app.core.editor_scheduler import editor_scheduler as _es
-                            _ff = getattr(_es.get_video_processor(), "ffmpeg_path", "ffmpeg")
-                        except Exception:
-                            _ff = "ffmpeg"
-                        self._notify_edit("导出：叠轨 / 混音…")
-                        edited_temp_path = self._finalize_multitrack_export(
-                            edited_temp_path, ffmpeg_path=_ff
-                        )
-                    else:
-                        edited_temp_path = None
-                        self._last_export_error = "时间线拼接失败"
+                    if not built or not os.path.isfile(edited_temp_path) or not os.path.getsize(edited_temp_path):
+                        raise RuntimeError("无法拼接时间线，不会回退原片")
+                    try:
+                        from app.core.editor_scheduler import editor_scheduler as _es
+                        _ff = getattr(_es.get_video_processor(), "ffmpeg_path", "ffmpeg")
+                    except Exception:
+                        _ff = "ffmpeg"
+                    self._notify_edit("导出：叠轨 / 混音…")
+                    final_path = self._finalize_multitrack_export(
+                        edited_temp_path, ffmpeg_path=_ff
+                    )
+                    if not final_path or not os.path.isfile(final_path) or not os.path.getsize(final_path):
+                        raise RuntimeError("叠轨或混音未返回有效产物，不会回退原片")
+                    edited_temp_path = final_path
                 except Exception as _e:
-                    logger.error(f'构建剪辑后视频失败，回退原始文件: {_e}')
                     self._last_export_error = f"时间线构建失败: {_e}"
-                    edited_temp_path = None
+                    self._notify_edit("导出失败：时间线构建未完成")
+                    logger.error("时间线构建失败，停止导出: %s", _e)
+                    if edited_temp_path and os.path.isfile(edited_temp_path):
+                        try:
+                            os.remove(edited_temp_path)
+                        except OSError as cleanup_error:
+                            logger.warning("清理导出临时文件失败: %s", cleanup_error)
+                    QMessageBox.warning(self, "导出失败", self._last_export_error)
+                    return
             clip_path = edited_temp_path or source_clip_path
             if not os.path.exists(clip_path):
                 QMessageBox.warning(

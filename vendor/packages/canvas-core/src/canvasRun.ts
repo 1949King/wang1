@@ -127,6 +127,8 @@ export function summarizeResult(res: RunResult): string {
 }
 
 /** 把执行结果映射成「节点 id → 状态补丁」（纯函数；前端只负责写回 store）。 */
+const MISSING_OUTPUT = "执行返回成功，但没有可回写的产物";
+
 export function resultToNodePatches(
   res: RunResult,
 ): Array<{ id: string; patch: Record<string, unknown> }> {
@@ -135,18 +137,48 @@ export function resultToNodePatches(
     const id = String(e.node_id || e.id || "");
     if (!id) continue;
     if (e.status === "done" || e.status === "cached") {
-      out.push({ id, patch: { status: "success" } });
+      const primary = asRecord(e.output);
+      const fallback = asRecord(res.outputs?.[id]);
+      const read = (...keys: string[]) => {
+        for (const obj of [primary, fallback]) {
+          if (!obj) continue;
+          for (const key of keys) {
+            const candidates = Array.isArray(obj[key]) ? obj[key] : [obj[key]];
+            const value = candidates.find((v: unknown): v is string => typeof v === "string" && Boolean(v.trim()));
+            if (value) return value;
+          }
+        }
+        return "";
+      };
+      const patch: Record<string, unknown> = { status: "success", errorMessage: "" };
+      const image = read("image_data_url", "image_url", "images",
+        ...(e.kind === "image" || e.kind === "shot" || e.kind === "generator" ? ["url"] : []));
+      const video = read("video_url");
+      const audio = read("audio_url");
+      const text = read("text");
+      if (image) patch.imageUrl = image;
+      if (video) patch.videoUrl = video;
+      if (audio) patch.audioUrl = audio;
+      if (text) patch.content = text;
+      out.push({ id, patch: image || video || audio || text
+        ? patch : { status: "failed", errorMessage: MISSING_OUTPUT } });
     } else if (e.status === "failed") {
       out.push({
         id,
         patch: {
           status: "failed",
-          errorMessage: String(e.reason || e.message || "失败").slice(0, 200),
+          errorMessage: String(e.error || e.reason || e.message || "失败").slice(0, 200),
         },
       });
     }
   }
   return out;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
 }
 
 export interface RunWithConfirmHooks {
@@ -197,12 +229,16 @@ export async function runGraphWithConfirm(
   hooks.onBusy?.(true);
   try {
     const res = await runCanvasGraph({ graph, dryRun: false, useCache: true });
-    for (const { id, patch } of resultToNodePatches(res)) {
+    const patches = resultToNodePatches(res);
+    for (const { id, patch } of patches) {
       hooks.onNodePatch(id, patch);
     }
-    const msg = summarizeResult(res);
+    const missing = patches.filter(({ patch }) => patch.errorMessage === MISSING_OUTPUT).length;
+    const msg = missing
+      ? `执行返回，但有 ${missing} 个节点没有可回写的产物，请查看失败卡片`
+      : summarizeResult(res);
     hooks.onStatus(msg);
-    return { ok: Boolean(res.ok), message: msg };
+    return { ok: Boolean(res.ok) && !missing, message: msg };
   } finally {
     hooks.onBusy?.(false);
   }

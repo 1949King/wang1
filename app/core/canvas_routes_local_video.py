@@ -133,6 +133,99 @@ def _delegate_local_video_infer(body: dict, image_path: str, fam: str) -> dict:
     return res
 
 
+def _run_local_video_pull(model_id: str) -> dict:
+    """下载本地视频权重；同步端点与后台任务共用同一实现。"""
+    try:
+        from app.core.neural import video_gen as vg
+        res = vg.get_video_engine().pull(model_id)
+        if not isinstance(res, dict):
+            return {"ok": bool(res), "message": "" if res else "模型下载失败"}
+        logger.info("[/host/local-video-generate] pull %s ok=%s", model_id, res.get("ok"))
+        return res
+    except Exception as e:
+        logger.exception("[/host/local-video-generate] pull 失败")
+        return {"ok": False, "message": str(e)}
+
+
+def _run_local_video_generate(body: dict) -> dict:
+    """执行本地视频生成（同步端点与后台任务共用的唯一实现）。"""
+    try:
+        from app.core.neural import video_gen as vg
+    except Exception as e:
+        return {"ok": False, "message": f"视频模块加载失败: {e}"}
+
+    model_id = str(body.get("model_id") or "svd-xt-i2v").strip()
+    image_path = str(body.get("image_path") or "").strip()
+    image_data = str(
+        body.get("image")
+        or body.get("image_url")
+        or body.get("first_frame")
+        or body.get("reference_image")
+        or ""
+    ).strip()
+    if not image_path and image_data:
+        try:
+            from app.core.local_video_infer import resolve_image_path
+
+            image_path = (
+                resolve_image_path(
+                    image_data,
+                    dest_dir=os.path.join("短剧AI剪辑输出", "_video_input"),
+                    name_hint="canvas",
+                )
+                or ""
+            )
+        except Exception:
+            logger.debug("[/host/local-video-infer] 首帧解析失败", exc_info=True)
+            image_path = ""
+        if not image_path:
+            return {
+                "ok": False,
+                "message": "首帧图无法解析：支持 data URL / 本地路径 / /inbox_file/ URL",
+            }
+
+    if not model_id.startswith("svd"):
+        fam = _family_of_model_id(model_id)
+        if fam:
+            from app.core.neural import model_family as MF
+
+            spec = MF.spec_of(fam)
+            if spec is not None and MF.BACKEND_LOCAL_VIDEO in spec.backends:
+                res = _delegate_local_video_infer(body, image_path, fam)
+                logger.info(
+                    "[/host/local-video-generate] M4 注册表路由 %s→local_video_infer ok=%s",
+                    fam,
+                    res.get("ok") if isinstance(res, dict) else None,
+                )
+                return res if isinstance(res, dict) else {"ok": bool(res)}
+    if not image_path:
+        return {
+            "ok": False,
+            "message": "需要首帧图（image / image_url / first_frame / image_path 任一，SVD 是图生视频）",
+        }
+    try:
+        res = vg.get_video_engine().generate(
+            model_id,
+            prompt=str(body.get("prompt") or ""),
+            image_path=image_path,
+            seconds=float(body.get("seconds") or 1.5),
+            fps=int(body.get("fps") or 7),
+            seed=int(body.get("seed") or 0),
+            out_path=str(body.get("out_path") or ""),
+        )
+    except Exception as e:
+        logger.exception("[/host/local-video-generate] 失败")
+        return {"ok": False, "message": str(e)}
+    if not isinstance(res, dict):
+        return {"ok": bool(res), "message": "" if res else "本地视频生成失败"}
+    if str(body.get("last_frame") or "").strip():
+        res.setdefault("warnings", []).append(
+            "SVD 族是单首帧图生视频，不支持尾帧 ⇒ 本次尾帧未生效（%s）" % model_id
+        )
+    logger.info("[/host/local-video-generate] generate %s ok=%s", model_id, res.get("ok"))
+    return res
+
+
 class CanvasLocalVideoRoutesMixin:
     """本地视频生成端点（由 `_BridgeHandler` 继承）。"""
 
@@ -157,6 +250,31 @@ class CanvasLocalVideoRoutesMixin:
 
         model_id = str(body.get("model_id") or "svd-xt-i2v").strip()
 
+        # 异步：立即返回任务快照，由 /host/generation/status 轮询；任务体与同步路径共用 helper。
+        if body.get("async") is True and action in ("generate", "pull"):
+            from app.core import canvas_gen_jobs as _gen_jobs
+
+            def _run_job(report):
+                if action == "pull":
+                    report.stage("await_provider", "正在拉取本地模型")
+                    report.note("本地模型下载进行中，取消只会停止等待")
+                    return _run_local_video_pull(model_id)
+                report.stage("await_provider", "正在生成本地视频")
+                report.note("本地模型不提供真实百分比进度")
+                return _run_local_video_generate(body)
+
+            job = _gen_jobs.submit(
+                kind="video",
+                fn=_run_job,
+                label=f"{'本地视频下载' if action == 'pull' else '本地视频生成'} {model_id}",
+                meta={"route": "local-video", "action": action, "model_id": model_id},
+                priority=body.get("priority", 0),
+            )
+            logger.info("[/host/local-video-generate] async submit %s model=%s job=%s",
+                        action, model_id, job.get("job_id"))
+            self._json(200, {"ok": True, "job": job})
+            return
+
         # ── models：只读列出可选模型（含实测体积/显存/内存需求）──
         if action == "models":
             self._json(
@@ -177,93 +295,11 @@ class CanvasLocalVideoRoutesMixin:
 
         # ── pull：下载模型（长耗时；前端应轮询或接受长请求）──
         if action == "pull":
-            res = vg.get_video_engine().pull(model_id)
-            logger.info("[/host/local-video-generate] pull %s ok=%s", model_id, res.get("ok"))
+            res = _run_local_video_pull(model_id)
             self._json(200 if res.get("ok") else 400, res)
             return
 
         # ── generate：生成视频 ──
-        image_path = str(body.get("image_path") or "").strip()
-        image_data = str(
-            body.get("image")
-            or body.get("image_url")
-            or body.get("first_frame")
-            or body.get("reference_image")
-            or ""
-        ).strip()
-        if not image_path and image_data:
-            try:
-                from app.core.local_video_infer import resolve_image_path
-
-                image_path = (
-                    resolve_image_path(
-                        image_data,
-                        dest_dir=os.path.join("短剧AI剪辑输出", "_video_input"),
-                        name_hint="canvas",
-                    )
-                    or ""
-                )
-            except Exception:
-                logger.debug("[/host/local-video-infer] 首帧解析失败", exc_info=True)
-                image_path = ""
-            if not image_path:
-                self._json(
-                    400,
-                    {
-                        "ok": False,
-                        "message": "首帧图无法解析：支持 data URL / 本地路径 / /inbox_file/ URL",
-                    },
-                )
-                return
-
-        # ★ M4 入口合一（统一引擎，2026-10-24）：本端点从「video_gen 专属」升级为
-        #   「本地视频统一入口」——族→后端的裁定交给 model_family 注册表：
-        #   svd 族（本端点原生）走 ④；其余族按注册表声明委托 ③ generate_video_local。
-        #   新模型接入 = 登记一条 spec，端点零改动（这正是合一的意义）。
-        if not model_id.startswith("svd"):
-            fam = _family_of_model_id(model_id)
-            if fam:
-                from app.core.neural import model_family as MF
-
-                spec = MF.spec_of(fam)
-                if spec is not None and MF.BACKEND_LOCAL_VIDEO in spec.backends:
-                    res = _delegate_local_video_infer(body, image_path, fam)
-                    logger.info(
-                        "[/host/local-video-generate] M4 注册表路由 %s→local_video_infer ok=%s",
-                        fam,
-                        res.get("ok"),
-                    )
-                    self._json(200 if res.get("ok") else 400, res)
-                    return
-        if not image_path:
-            self._json(
-                400,
-                {
-                    "ok": False,
-                    "message": "需要首帧图（image / image_url / first_frame / image_path 任一，SVD 是图生视频）",
-                },
-            )
-            return
-        try:
-            res = vg.get_video_engine().generate(
-                model_id,
-                prompt=str(body.get("prompt") or ""),
-                image_path=image_path,
-                seconds=float(body.get("seconds") or 1.5),
-                fps=int(body.get("fps") or 7),
-                seed=int(body.get("seed") or 0),
-                out_path=str(body.get("out_path") or ""),
-            )
-        except Exception as e:
-            logger.exception("[/host/local-video-generate] 失败")
-            self._json(500, {"ok": False, "message": str(e)})
-            return
-        # ★ 诚实边界（2026-11-01）：SVD 是**单首帧**图生视频，不吃尾帧。
-        #   前端现在会把节点尾帧一起下发，这里必须如实说明「收到了但这一族用不上」——
-        #   沉默会让用户以为首尾帧插值生效了。
-        if str(body.get("last_frame") or "").strip() and isinstance(res, dict):
-            res.setdefault("warnings", []).append(
-                "SVD 族是单首帧图生视频，不支持尾帧 ⇒ 本次尾帧未生效（%s）" % model_id)
-        logger.info("[/host/local-video-generate] generate %s ok=%s", model_id, res.get("ok"))
+        res = _run_local_video_generate(body)
         self._json(200 if res.get("ok") else 400, res)
         return

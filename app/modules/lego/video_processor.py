@@ -5,12 +5,15 @@
 """
 
 import os
+import math
 import subprocess
 import tempfile
 import shutil
 from typing import Dict, List, Any, Optional, Callable, Tuple
 from dataclasses import dataclass
 from app.modules.lego.lut_filter import build_lut_vf
+from app.core.speed_ramping import chain_atempo_filters
+from .video_rotation import video_stream_rotation
 import logging
 
 logger = logging.getLogger(__name__)
@@ -56,6 +59,7 @@ class VideoInfo:
     bitrate: int
     size: int
     bit_rate: str = ""
+    rotation: float = 0.0
 
 
 def detect_gpu_encoder(ffmpeg_path: str = "ffmpeg") -> str:
@@ -180,7 +184,8 @@ def get_video_info(video_path: str, ffprobe_path: str = None) -> Optional[VideoI
             fps = float(num) / float(den) if float(den) != 0 else 30
         else:
             fps = float(fps_str)
-        
+
+        rotation = video_stream_rotation(video_stream)
         return VideoInfo(
             path=video_path,
             duration=float(format_info.get("duration", 0)),
@@ -189,7 +194,8 @@ def get_video_info(video_path: str, ffprobe_path: str = None) -> Optional[VideoI
             fps=fps,
             codec=video_stream.get("codec_name", "unknown"),
             bitrate=int(format_info.get("bit_rate", 0)),
-            size=int(format_info.get("size", 0))
+            size=int(format_info.get("size", 0)),
+            rotation=rotation,
         )
     except Exception as e:
         logger.error(f"获取视频信息失败: {e}")
@@ -1687,7 +1693,8 @@ def trim_video(
             ffmpeg_path,
             "-ss", str(start_time),
             "-i", video_path,
-            "-to", str(end_time),
+            # 输入侧 -ss 已重置输出时间原点，输出侧只传片段长度。
+            "-t", str(float(end_time) - float(start_time)),
             "-c:v", settings.encoder,
             "-b:v", settings.bitrate,
             "-preset", settings.preset,
@@ -1757,6 +1764,13 @@ def add_watermark(
         return False
 
 
+def timeline_atempo(speed: float) -> str:
+    """单片段和独立音轨共用变速曲线的分级 atempo，拒绝非有限倍率。"""
+    if not math.isfinite(speed) or speed < 0.01:
+        raise ValueError(f"无效音频倍率: {speed}")
+    return chain_atempo_filters(speed)
+
+
 def change_speed(
     video_path: str,
     output_path: str,
@@ -1769,7 +1783,7 @@ def change_speed(
     
     try:
         video_filter = f"setpts={1/speed}*PTS"
-        audio_filter = f"atempo={speed}" if 0.5 <= speed <= 2.0 else f"atempo=2.0,atempo={speed/2}"
+        audio_filter = timeline_atempo(speed)
         
         cmd = [
             ffmpeg_path,
@@ -1893,8 +1907,17 @@ def mix_timeline_audio(
         c for c in (audio_clips or [])
         if c.get("path") and os.path.exists(c.get("path"))
     ]
+    mv = max(0.0, float(1.0 if master_volume is None else master_volume))
     if not clips:
         try:
+            if mv != 1.0:
+                result = subprocess.run(
+                    [ffmpeg_path, "-y", "-i", video_path, "-c:v", "copy", "-af", f"volume={mv}",
+                     "-c:a", settings.audio_codec, "-b:a", settings.audio_bitrate, output_path],
+                    capture_output=True, timeout=600,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                return result.returncode == 0 and os.path.isfile(output_path)
             shutil.copy2(video_path, output_path)
             return os.path.exists(output_path)
         except Exception:
@@ -1943,7 +1966,6 @@ def mix_timeline_audio(
 
         filters = []
         mix_labels = []
-        mv = max(0.0, float(master_volume or 1.0))
         if has_audio:
             filters.append(f"[0:a]volume={mv},apad=whole_dur={vdur}[a0]")
             mix_labels.append("[a0]")
@@ -1961,12 +1983,15 @@ def mix_timeline_audio(
             if out_p <= in_p + 0.01:
                 dur = float(c.get("duration", 0) or 0)
                 out_p = in_p + dur if dur > 0.01 else in_p + 3600.0
-            vol = max(0.0, float(c.get("volume", 1.0) or 1.0)) * mv
+            gain = c.get("volume")
+            vol = max(0.0, float(1.0 if gain is None else gain)) * mv
+            speed = float(c.get("speed") or 1.0)
+            tempo = timeline_atempo(speed) + "," if speed != 1.0 else ""
             delay_ms = int(round(st * 1000))
             lab = f"a{idx}"
             filters.append(
                 f"[{idx}:a]atrim={in_p}:{out_p},asetpts=PTS-STARTPTS,"
-                f"volume={vol},adelay={delay_ms}|{delay_ms},"
+                f"{tempo}volume={vol},adelay={delay_ms}|{delay_ms},"
                 f"apad=whole_dur={vdur}[{lab}]"
             )
             mix_labels.append(f"[{lab}]")

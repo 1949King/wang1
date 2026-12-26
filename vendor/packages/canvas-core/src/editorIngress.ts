@@ -25,7 +25,7 @@
  */
 import type { Node } from "@xyflow/react";
 import type { NodeData } from "./store";
-import { dataUrlToBlob, sendBlobToEditor, type BridgePrefs } from "./bridge";
+import { BRIDGE, dataUrlToBlob, sendBlobToEditor, type BridgePrefs } from "./bridge";
 import { pushBatchToTimeline, pickDoneIndices } from "./hostBatchOps";
 import type { BatchStatusResult } from "./bridge";
 
@@ -127,6 +127,64 @@ export function nodeLink(
   return link;
 }
 
+/** 画布的本地媒体引用：只认 /inbox_file/<name>（相对或本机 http URL）。 */
+export function isInboxFileUrl(url: string): boolean {
+  return /(?:^|\/)inbox_file\/[^/?#]+(?:[?#].*)?$/i.test(String(url || ""));
+}
+
+/**
+ * 入轨顺序：带正整数 shotNumber 的 shot 节点按镜号升序在前；其它节点保持原顺序在后。
+ * Array.prototype.sort 是稳定排序 —— 同镜号 / 同组节点不互相换位。
+ */
+export function sortNodesForIngest<T extends { data: unknown }>(nodes: T[]): T[] {
+  const shotOrder = (node: T): number => {
+    const d = node.data as NodeData;
+    if (d.kind !== "shot") return 0;
+    const shotNo = Number((d as { shotNumber?: unknown }).shotNumber);
+    return Number.isFinite(shotNo) && shotNo > 0 ? Math.trunc(shotNo) : 0;
+  };
+  return [...nodes].sort((a, b) => {
+    const sa = shotOrder(a);
+    const sb = shotOrder(b);
+    if (sa && sb) return sa - sb;
+    if (sa) return -1;
+    if (sb) return 1;
+    return 0;
+  });
+}
+
+/** /inbox_file/<name> 直接走后端本地路径快通道：不 fetch 成 Blob、不再回传一份。 */
+async function ingestInboxRef(
+  url: string,
+  title: string,
+  durationSec: number,
+  link: ReturnType<typeof nodeLink>,
+): Promise<void> {
+  const res = await fetch(`${BRIDGE}/ingest_path`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      path: url,
+      title,
+      send_to_editor: true,
+      kind: link.kind,
+      duration_sec: durationSec,
+      node_id: link.node_id,
+      shot_number: link.shot_number,
+      generation: link.generation,
+    }),
+  });
+  let data: { success?: boolean; message?: string } | null = null;
+  try {
+    data = (await res.json()) as { success?: boolean; message?: string };
+  } catch {
+    data = null;
+  }
+  if (!res.ok || data?.success !== true) {
+    throw new Error(data?.message || `HTTP ${res.status}`);
+  }
+}
+
 /**
  * 节点集合 → 剪辑时间线。
  *
@@ -162,8 +220,8 @@ export async function ingestNodes(
     }
   }
 
-  // ── 常规通道：逐节点入轨 ──
-  const list = nodes.filter((n) => resolveArtifact(n.data as NodeData) !== null);
+  // ── 常规通道：逐节点入轨（带有效镜号的分镜先按镜号稳定排序） ──
+  const list = sortNodesForIngest(nodes.filter((n) => resolveArtifact(n.data as NodeData) !== null));
   if (!list.length) {
     setStatus("没有带图/视频的节点可入轨");
     return 0;
@@ -181,21 +239,27 @@ export async function ingestNodes(
       const prefix = String(i + 1).padStart(2, "0");
       const link = nodeLink(n.id, d);
       if (art.kind === "video" || art.kind === "audio") {
-        const resp = await fetch(art.url);
-        const blob = await resp.blob();
-        // 扩展名按真实 MIME 判定，别硬编码 —— 旧代码 audio 一律 mp3，
-        // 但部分音频是 wav，落错扩展名会让剪辑侧解码异常。
-        const ext =
-          blob.type.includes("mpeg") || blob.type.includes("mp3")
-            ? "mp3"
-            : blob.type.includes("wav") || blob.type.includes("wave")
-              ? "wav"
-              : "mp4";
-        await sendBlobToEditor(blob, `${prefix}_${title}.${ext}`, prefs, {
-          title,
-          duration_sec: art.duration,
-          ...link,
-        });
+        if (isInboxFileUrl(art.url)) {
+          await ingestInboxRef(art.url, title, art.duration, link);
+        } else {
+          const resp = await fetch(art.url);
+          const blob = await resp.blob();
+          // 扩展名按真实 MIME 判定，别硬编码 —— 旧代码 audio 一律 mp3，
+          // 但部分音频是 wav，落错扩展名会让剪辑侧解码异常。
+          const ext =
+            blob.type.includes("mpeg") || blob.type.includes("mp3")
+              ? "mp3"
+              : blob.type.includes("wav") || blob.type.includes("wave")
+                ? "wav"
+                : "mp4";
+          await sendBlobToEditor(blob, `${prefix}_${title}.${ext}`, prefs, {
+            title,
+            duration_sec: art.duration,
+            ...link,
+          });
+        }
+      } else if (isInboxFileUrl(art.url)) {
+        await ingestInboxRef(art.url, title, art.duration, link);
       } else {
         const blob = await dataUrlToBlob(art.url);
         await sendBlobToEditor(blob, `${prefix}_${title}.png`, prefs, {
@@ -206,11 +270,15 @@ export async function ingestNodes(
       }
       // 数字人节点：音频入轨后再补一条形象图，形成双轨
       if (d.kind === "digitalHuman" && d.imageUrl && art.kind !== "image") {
-        const imgBlob = await dataUrlToBlob(d.imageUrl);
-        await sendBlobToEditor(imgBlob, `${prefix}_${title}.png`, prefs, {
-          title: `${title}·形象`,
-          ...link,
-        });
+        if (isInboxFileUrl(d.imageUrl)) {
+          await ingestInboxRef(d.imageUrl, `${title}·形象`, 0, link);
+        } else {
+          const imgBlob = await dataUrlToBlob(d.imageUrl);
+          await sendBlobToEditor(imgBlob, `${prefix}_${title}.png`, prefs, {
+            title: `${title}·形象`,
+            ...link,
+          });
+        }
       }
       ok += 1;
     } catch (e) {

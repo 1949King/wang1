@@ -134,6 +134,12 @@
   flex: 0 0 auto;
 }
 
+/* 生成产物落盘状态（2026-12-13）：只加一行文字，不改卡片尺寸与磁吸规则 */
+.nv-card-artifact {
+  color: #7dd3fc;
+  margin-right: 6px;
+}
+
 .nv-card-meta {
   margin: 0;
   color: #9aa0b4;

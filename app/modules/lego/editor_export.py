@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import math
 import logging
 import subprocess
 import shutil
@@ -14,6 +15,23 @@ import tempfile
 from typing import Any, Callable, List, Optional, Protocol
 
 logger = logging.getLogger(__name__)
+
+
+def export_gain(value) -> float:
+    """音量 0 是显式静音，只有缺值才回到单位增益。"""
+    return float(1.0 if value is None else value)
+
+
+def has_audio_edits(editor, clips) -> bool:
+    """有音频编辑时，不能跳过时间线构建或失败后拿原声冒充成片。"""
+    return export_gain(getattr(editor, "_master_volume", None)) != 1.0 or any(
+        export_gain(c.get("volume")) != 1.0
+        or editor._track_volume_for_clip(c) != 1.0
+        or float(c.get("speed") or 1.0) != 1.0
+        or any(isinstance(k, dict) and (k.get("prop") or k.get("property")) == "volume"
+               for k in c.get("keyframes") or [])
+        for c in clips
+    )
 
 
 class _EditorExportHost(Protocol):
@@ -47,6 +65,37 @@ def is_export_audio_clip(editor: _EditorExportHost, c: Optional[dict]) -> bool:
     return path.endswith((".mp3", ".wav", ".aac", ".m4a", ".flac", ".ogg"))
 
 
+def is_export_video_clip(editor: _EditorExportHost, clip: dict) -> bool:
+    """用于选主轨和预检，不依据文件存不存在来改变轨道含义。"""
+    if not clip or str(clip.get("type") or "").strip().lower() == "subtitle":
+        return False
+    tracks = getattr(getattr(editor, "_timeline_widget", None), "_tracks", []) or []
+    track = int(clip.get("track", 0) or 0)
+    if 0 <= track < len(tracks) and tracks[track].get("type") == "subtitle":
+        return False
+    return not is_export_audio_clip(editor, clip)
+
+
+def _export_clip_label(clip: dict) -> str:
+    return str(clip.get("name") or clip.get("title") or clip.get("label")
+               or os.path.basename(str(clip.get("path") or "")) or clip.get("id") or "未命名片段")
+
+
+def resolve_export_video_source(clip: dict) -> str:
+    """选原始素材，不改动快照内的活体片段。"""
+    from app.modules.lego.editor_preview_ux import is_proxy_path
+
+    path = str(clip.get("path") or "")
+    label = _export_clip_label(clip)
+    if is_proxy_path(path):
+        path = str(clip.get("original_path") or "")
+        if not path or is_proxy_path(path) or not os.path.isfile(path):
+            raise RuntimeError(f"视频片段「{label}」缺少可用原片，请重新链接素材")
+    if not path or not os.path.isfile(path):
+        raise RuntimeError(f"视频片段「{label}」的素材不存在，请重新链接素材")
+    return path
+
+
 def collect_export_audio_clips(editor: _EditorExportHost) -> list:
     """独立音频轨（跳过与视频联动的内嵌音）。"""
     out = []
@@ -59,7 +108,9 @@ def collect_export_audio_clips(editor: _EditorExportHost) -> list:
         if not c.get("path") or not os.path.exists(c.get("path")):
             continue
         item = dict(c)
-        item["volume"] = float(c.get("volume", 1.0) or 1.0) * editor._track_volume_for_clip(c)
+        item["volume"] = export_gain(c.get("volume")) * editor._track_volume_for_clip(c)
+        if item["volume"] <= 0:
+            continue  # 不解码被静音的独立音轨，也不让它影响混音时长。
         out.append(item)
     return out
 
@@ -98,14 +149,12 @@ def collect_export_overlay_clips(editor: _EditorExportHost, base_track: int) -> 
     out = []
     # 刀7：消费出口统一走 store.snapshot()（见 collect_export_audio_clips 同款说明）
     for c in editor._timeline_store.snapshot():
-        if is_export_audio_clip(editor, c):
-            continue
-        if not c.get("path") or not os.path.exists(c.get("path")):
+        if not is_export_video_clip(editor, c):
             continue
         ti = int(c.get("track", 0) or 0)
         if ti <= base_track:
             continue
-        item = dict(c)
+        item = dict(c, path=resolve_export_video_source(c))
         tf = normalize_clip_transform(c, fw, fh, defaults)
         item["opacity"] = tf["opacity"]
         item["pip_x"] = tf["x"]
@@ -236,7 +285,7 @@ def finalize_multitrack_export(
     # 刀7：base_track 计算改读 store.snapshot()，行数据出口收拢到真相源
     video_clips = [
         c for c in editor._timeline_store.snapshot()
-        if c.get("path") and os.path.exists(c.get("path")) and not is_export_audio_clip(editor, c)
+        if is_export_video_clip(editor, c)
     ]
     if video_clips:
         base_track = min(int(c.get("track", 0) or 0) for c in video_clips)
@@ -309,12 +358,14 @@ def finalize_multitrack_export(
                     logger.debug("清理临时文件失败: %s", e)
 
     audio_clips = collect_export_audio_clips(editor)
-    if audio_clips:
-        notify(f"正在混入音频轨（{len(audio_clips)} 段）…")
+    master = export_gain(getattr(editor, "_master_volume", None))
+    if audio_clips or master != 1.0:
+        require_mix = master != 1.0 or has_audio_edits(editor, audio_clips)
+        mix_out = None
+        notify(f"正在混入音频轨（{len(audio_clips)} 段）…" if audio_clips else "正在应用主音量…")
         try:
             from app.modules.lego.video_processor import mix_timeline_audio
             mix_out = tempfile.mktemp(suffix="_mix.mp4")
-            master = float(getattr(editor, "_master_volume", 1.0) or 1.0)
             if mix_timeline_audio(
                 current, audio_clips, mix_out, ffmpeg_path, master_volume=master
             ):
@@ -333,6 +384,8 @@ def finalize_multitrack_export(
                     if warnings:
                         notify("；".join(warnings))
                     return mix_out
+            if require_mix:
+                raise RuntimeError("音量或变速混音失败，已停止导出")
             warnings.append("独立音频混音失败，成片可能缺少 BGM")
             try:
                 if os.path.exists(mix_out):
@@ -340,6 +393,14 @@ def finalize_multitrack_export(
             except Exception as e:
                 logger.debug("删除混音失败临时文件失败: %s", e)
         except Exception as e:
+            if require_mix:
+                for path in (mix_out, current if current != video_path else None):
+                    if path and os.path.isfile(path):
+                        try:
+                            os.remove(path)
+                        except OSError as cleanup_error:
+                            logger.warning("清理混音临时文件失败: %s", cleanup_error)
+                raise
             warnings.append(f"音频轨跳过: {e}")
             logger.info(f'音频轨导出跳过: {e}')
 
@@ -361,28 +422,20 @@ def build_edited_video(editor, output_path: str) -> bool:
     （此前滤镜/转场仅在预览里显示，不进成品）。
     返回是否成功。
     """
-    # 刀7：行数据改从 store.snapshot() 取；元素仍是 live dict，
-    # 下方「代理→原片」clip["path"] = alt 原地回写是既有行为，保持不变。
-    clips = [c for c in editor._timeline_store.snapshot()
-             if c.get("path") and os.path.exists(c.get("path"))]
-    # 导出主故事线：视频轨；音频/上层轨在 _finalize_multitrack_export 处理
-    clips = [c for c in clips if not is_export_audio_clip(editor, c)]
-    clips = sorted(clips, key=lambda c: (int(c.get("track", 0) or 0), float(c.get("start_time", 0))))
-    # 同时刻多层：最低轨作主线；上层叠轨在 finalize 中画中画
-    if clips:
-        base_track = min(int(c.get("track", 0) or 0) for c in clips)
-        clips = [c for c in clips if int(c.get("track", 0) or 0) == base_track]
-    clips = sorted(clips, key=lambda c: float(c.get("start_time", 0)))
-    clips = [c for c in clips
-             if float(c.get("out_point", 0)) - float(c.get("in_point", 0)) > 0.01]
+    clips = [c for c in editor._timeline_store.snapshot() if is_export_video_clip(editor, c)]
     if not clips:
         return False
+    # 先按轨道选主线，再检查素材；底轨缺失不能把上层视频误当主线导出。
+    base_track = min(int(c.get("track", 0) or 0) for c in clips)
+    clips = sorted((c for c in clips if int(c.get("track", 0) or 0) == base_track),
+                   key=lambda c: float(c.get("start_time", 0)))
+    sources = [(c, resolve_export_video_source(c)) for c in clips]
     import tempfile
     try:
         from app.modules.lego.video_processor import (
             trim_video, merge_videos, apply_video_filter,
             merge_with_transitions, map_filter_to_vf,
-            bake_clip_transform, collect_clip_keyframes,
+            bake_clip_transform, collect_clip_keyframes, timeline_atempo,
         )
         from app.core.editor_scheduler import editor_scheduler
         ffmpeg_path = getattr(editor_scheduler.get_video_processor(), "ffmpeg_path", "ffmpeg")
@@ -391,7 +444,7 @@ def build_edited_video(editor, output_path: str) -> bool:
             from app.modules.lego.video_processor import (
                 trim_video, merge_videos, apply_video_filter,
                 merge_with_transitions, map_filter_to_vf,
-                bake_clip_transform, collect_clip_keyframes,
+                bake_clip_transform, collect_clip_keyframes, timeline_atempo,
             )
         except Exception:
             return False
@@ -404,7 +457,7 @@ def build_edited_video(editor, output_path: str) -> bool:
         # 记录上一段在时间线上的结束位置（用于处理空隙）
         last_end_time = 0.0
         # 获取视频分辨率用于生成黑场
-        first_clip_path = clips[0].get("path") if clips else ""
+        first_clip_path = sources[0][1]
         frame_width, frame_height = 1920, 1080
         if first_clip_path:
             try:
@@ -417,31 +470,23 @@ def build_edited_video(editor, output_path: str) -> bool:
             except Exception as e:
                 logger.debug("读取视频分辨率失败: %s", e)
 
-        for clip in clips:
-            src = clip.get("path")
-            # 导出禁止误用代理文件（预览用 proxy_path，成片必须原片）
-            try:
-                from app.modules.lego.editor_preview_ux import is_proxy_path
-                if is_proxy_path(str(src or "")):
-                    alt = str(clip.get("original_path") or "")
-                    if alt and os.path.isfile(alt):
-                        src = alt
-                        clip["path"] = alt
-                    else:
-                        logger.error("导出跳过疑似代理路径片段: %s", src)
-                        continue
-            except Exception:
-                logger.debug("导出前代理路径检查异常，按原路径继续: %s", src, exc_info=True)
+        for clip, src in sources:
+            label = _export_clip_label(clip)
             dur = editor._probe_video_duration(src) or 0.0
-            in_p = float(clip.get("in_point", 0))
-            out_p = float(clip.get("out_point", dur))
+            in_p = float(clip.get("in_point") or 0)
+            out_value = clip.get("out_point")
+            out_p = float(dur if out_value is None else out_value)
             clip_start_time = float(clip.get("start_time", 0))
+            if (not math.isfinite(in_p) or not math.isfinite(out_p) or not 0 <= in_p < out_p
+                    or (dur > 0 and in_p >= dur)):
+                raise RuntimeError(f"视频片段「{label}」的入点或出点无效，无法裁剪")
 
             # ── 处理时间线空隙：当前片段起点与上一段终点之间的空白 ──
             gap_duration = clip_start_time - last_end_time
             if gap_duration > 0.01:
                 # 生成黑场视频填充空隙
                 gap_seg = tempfile.mktemp(suffix=".mp4")
+                tmp_segments.append(gap_seg)
                 try:
                     cmd = [
                         ffmpeg_path, "-y",
@@ -455,21 +500,19 @@ def build_edited_video(editor, output_path: str) -> bool:
                         cmd, capture_output=True, timeout=600,
                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
-                    if r.returncode == 0 and os.path.exists(gap_seg):
-                        tmp_segments.append(gap_seg)
-                        filtered_segments.append(gap_seg)
-                        durations.append(gap_duration)
-                        if len(filtered_segments) >= 2:
-                            transitions.append({"type": "淡入淡出", "duration": 0.1})
+                    if r.returncode != 0 or not os.path.isfile(gap_seg) or not os.path.getsize(gap_seg):
+                        raise RuntimeError("未生成有效黑场文件")
                 except Exception as e:
-                    logger.error(f'生成空隙黑场失败: {e}')
+                    raise RuntimeError(f"视频片段「{label}」前的空隙填充失败: {e}") from e
+                filtered_segments.append(gap_seg)
+                durations.append(gap_duration)
+                if len(filtered_segments) >= 2:
+                    transitions.append({"type": "淡入淡出", "duration": 0.1})
 
-            if out_p - in_p <= 0.01:
-                continue
             seg = tempfile.mktemp(suffix=".mp4")
-            if not trim_video(src, seg, in_p, out_p, ffmpeg_path):
-                continue
             tmp_segments.append(seg)
+            if not trim_video(src, seg, in_p, out_p, ffmpeg_path) or not os.path.isfile(seg) or not os.path.getsize(seg):
+                raise RuntimeError(f"视频片段「{label}」裁剪失败，请检查素材后重试")
             # ── 烘焙滤镜：把预览级 filter 真正写进视频段 ──
             # 安全读取 effects：可能是 dict（已应用滤镜/调节）或 list/缺失
             _eff = clip.get("effects")
@@ -490,30 +533,40 @@ def build_edited_video(editor, output_path: str) -> bool:
                     final_seg = fseg
             # 片段速度
             speed = float(clip.get("speed", 1.0) or 1.0)
-            if abs(speed - 1.0) > 0.01:
+            if speed != 1.0:
                 sseg = tempfile.mktemp(suffix=".mp4")
+                tmp_segments.append(sseg)
                 try:
+                    # 慢放时最后一帧的显示时间也要缩放；atempo 尾端有少量窗口误差。
+                    # 按原帧率采样并补齐音频尾端，再按同一目标时长截断。
+                    target = (out_p - in_p) / speed
                     cmd = [
                         ffmpeg_path, "-y", "-i", final_seg,
-                        "-filter:v", f"setpts={1.0/speed}*PTS",
-                        "-filter:a", f"atempo={max(0.5, min(2.0, speed))}",
+                        "-filter:v", f"setpts={1.0/speed}*PTS,fps=source_fps",
+                        "-filter:a", f"{timeline_atempo(speed)},apad=whole_dur={target}",
+                        "-t", str(target),
                         "-c:v", "libx264", "-c:a", "aac", sseg,
                     ]
                     r = subprocess.run(
                         cmd, capture_output=True, timeout=600,
                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
-                    if r.returncode == 0 and os.path.exists(sseg):
-                        tmp_segments.append(sseg)
-                        final_seg = sseg
+                    if r.returncode != 0 or not os.path.exists(sseg):
+                        raise RuntimeError(f"变速失败（{speed} 倍）")
+                    final_seg = sseg
                 except Exception as e:
-                    logger.error(f'变速烘焙失败: {e}')
+                    raise RuntimeError(f"变速烘焙失败: {e}") from e
             # 音量（片段 × 轨道）；若有 volume 关键帧则交给 transform 烘焙
-            vol = float(clip.get("volume", 1.0) or 1.0) * editor._track_volume_for_clip(clip)
+            track_gain = editor._track_volume_for_clip(clip)
+            vol = export_gain(clip.get("volume")) * track_gain
             vol_kfs = collect_clip_keyframes(clip, "volume")
+            # 冻结的变换器把 base_volume=0 当作缺值；静音优先于整段音量曲线。
+            if track_gain == 0:
+                vol_kfs = []
             op_kfs = collect_clip_keyframes(clip, "opacity")
-            if not vol_kfs and abs(vol - 1.0) > 0.01:
+            if not vol_kfs and vol != 1.0:
                 vseg = tempfile.mktemp(suffix=".mp4")
+                tmp_segments.append(vseg)
                 try:
                     cmd = [
                         ffmpeg_path, "-y", "-i", final_seg,
@@ -524,11 +577,11 @@ def build_edited_video(editor, output_path: str) -> bool:
                         cmd, capture_output=True, timeout=600,
                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
-                    if r.returncode == 0 and os.path.exists(vseg):
-                        tmp_segments.append(vseg)
-                        final_seg = vseg
+                    if r.returncode != 0 or not os.path.exists(vseg):
+                        raise RuntimeError("音量滤镜执行失败")
+                    final_seg = vseg
                 except Exception as e:
-                    logger.error(f'音量烘焙失败: {e}')
+                    raise RuntimeError(f"音量烘焙失败: {e}") from e
 
             # 缩放 / 不透明度（静态 + 关键帧）→ 成片
             scale = 1.0
@@ -566,7 +619,7 @@ def build_edited_video(editor, output_path: str) -> bool:
             except Exception:
                 pos_x, pos_y = 0.5, 0.5
             # 音量关键帧：轨音量 × 关键帧值（片段 volume 由关键帧替代）
-            xf_base_vol = float(editor._track_volume_for_clip(clip)) if vol_kfs else 1.0
+            xf_base_vol = track_gain if vol_kfs else 1.0
             need_xf = (
                 abs(scale - 1.0) > 0.01
                 or opacity < 0.995
@@ -603,11 +656,13 @@ def build_edited_video(editor, output_path: str) -> bool:
                 ):
                     tmp_segments.append(tseg)
                     final_seg = tseg
+                elif vol_kfs:
+                    raise RuntimeError("音量关键帧烘焙失败，已停止导出")
                 else:
                     logger.info('变换/关键帧烘焙跳过（保持原片）')
 
             filtered_segments.append(final_seg)
-            seg_dur = (out_p - in_p) / max(0.05, speed)
+            seg_dur = (out_p - in_p) / speed
             durations.append(seg_dur)
             # 更新上一段结束时间（用于下一段计算空隙）
             last_end_time = clip_start_time + seg_dur
@@ -632,6 +687,7 @@ def build_edited_video(editor, output_path: str) -> bool:
         for seg in tmp_segments:
             try:
                 os.remove(seg)
-            except Exception as _e:
+            except FileNotFoundError:
+                continue
+            except OSError as _e:
                 logger.warning("操作异常（已忽略）: %s", _e)
-

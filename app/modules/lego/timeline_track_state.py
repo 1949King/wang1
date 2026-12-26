@@ -117,7 +117,7 @@ def apply_tracks(tracks: Optional[Sequence[Any]], saved: Any) -> int:
 
 
 def muted_track_indices(tracks: Optional[Sequence[Mapping[str, Any]]]) -> List[int]:
-    """被静音/独奏规则判为「不该出声」的轨道下标（供导出/预览过滤；暂未接线）。"""
+    """被静音/独奏规则判为「不该出声」的轨道下标（导出/预览经 effective_track_volume 消费）。"""
     if not tracks:
         return []
     any_solo = any(bool((t or {}).get("solo")) for t in tracks)
@@ -129,3 +129,25 @@ def muted_track_indices(tracks: Optional[Sequence[Mapping[str, Any]]]) -> List[i
         elif any_solo and not bool(st.get("solo")):
             out.append(i)
     return out
+
+
+def effective_track_volume(
+    tracks: Optional[Sequence[Mapping[str, Any]]],
+    clip: Optional[Mapping[str, Any]],
+) -> float:
+    """返回片段所在轨的有效增益：静音/独奏命中为 0.0，否则为轨道音量（缺值 1.0）。
+
+    轨道下标越界或轨道表为空时沿用旧口径返回 1.0；音量 0 是显式静音，不能当缺值回退。
+    """
+    if not clip or not tracks:
+        return 1.0
+    idx = track_index_of(clip)
+    if idx < 0 or idx >= len(tracks):
+        return 1.0
+    if idx in muted_track_indices(tracks):
+        return 0.0
+    raw = track_state(tracks, idx).get("volume", 1.0)
+    try:
+        return float(1.0 if raw is None else raw)
+    except (TypeError, ValueError):
+        return 1.0

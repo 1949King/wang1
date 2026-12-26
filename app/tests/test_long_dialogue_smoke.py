@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_scrub_coalesce_and_busy_drop_still_in_editor_source():
     src = (ROOT / "app" / "modules" / "lego" / "editor_module.py").read_text(encoding="utf-8")
     assert "_scrub_preview_timer" in src
-    assert "setInterval(80)" in src
+    assert "if not st.isActive()" in src  # 连续输入不重置预览计时
     assert "_scrub_render_busy" in src
     assert "_scrub_busy_drops" in src
     assert "for_scrub=True" in src

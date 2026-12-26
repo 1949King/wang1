@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.canvas_ai_config_cache import cached_config, ollama_models_fast
+from app.core.canvas_ai_redaction import redact_ai_config_patch
 # 镜头作用（叙事层）：拆镜时给每镜猜作用。实现单独成文件，避免本文件超体积守卫。
 from app.core.aigc_shot_purpose import (
     infer_shot_purpose as _infer_shot_purpose,
@@ -325,7 +326,6 @@ def build_host_ai_config_patch() -> Dict[str, Any]:
     2026-10-20：整份结果短 TTL 缓存（默认 2s），避免一次点击触发多次重复组装。
     """
     return cached_config(_build_host_ai_config_patch_uncached)
-
 
 def _build_host_ai_config_patch_uncached() -> Dict[str, Any]:
     """从模型广场组装画布 channels（id 前缀 shiguang-），含 AIGC 生图/生视频。"""

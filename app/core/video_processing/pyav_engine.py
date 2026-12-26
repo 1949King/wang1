@@ -129,11 +129,21 @@ class PyAVVideoEngine:
                 # 禁用 B 帧参考以获得精确 seek
                 video.thread_type = "AUTO"
                 self._seek_to_time(c, video, timestamp)
+                # container.seek 默认落在关键帧上，直接取第一帧会返回关键帧图像
+                # （同一 GOP 内所有时间点看起来完全一样）。这里解码前进到目标时间点。
+                target_pts = int(timestamp / video.time_base)
 
                 for frame in c.decode(video):
+                    if frame.pts is not None and frame.pts < target_pts:
+                        continue
                     img = frame.to_ndarray(format="rgb24")
-                    ts = float(frame.pts * video.time_base) if frame.pts else timestamp
-                    return FrameData(image=img, timestamp=ts, frame_index=frame.index)
+                    ts = float(frame.pts * video.time_base) if frame.pts is not None else timestamp
+                    # 新版 PyAV 移除了 VideoFrame.index（实测 av 无该属性，会让整条取帧链路静默返回 None）
+                    index = getattr(frame, "index", None)
+                    if index is None:
+                        rate = float(video.average_rate) if video.average_rate else 0.0
+                        index = int(round(ts * rate)) if rate > 0 else -1
+                    return FrameData(image=img, timestamp=ts, frame_index=index)
         except Exception as e:
             logger.warning(f"extract_frame 失败: {e}")
         return None

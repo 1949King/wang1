@@ -19,6 +19,7 @@ import {
   listVideoModels,
   type VideoModelOption,
 } from "./bridge";
+import { awaitGeneration, type GenJob } from "./generationQueue";
 
 /** 本机视频模型条目（本机 diffusers 模型，**不是**云渠道模型）。 */
 export type LocalVideoModel = {
@@ -202,6 +203,10 @@ export async function generateVideoLocalViaHost(opts: {
   fps?: number;
   seed?: number;
   out_path?: string;
+  /** 任务化后支持中止等待/轮询（后端仍会标记取消） */
+  signal?: AbortSignal;
+  onProgress?: (job: GenJob) => void;
+  timeoutMs?: number;
 }): Promise<{
   ok: boolean;
   message?: string;
@@ -209,6 +214,7 @@ export async function generateVideoLocalViaHost(opts: {
   video_path?: string;
   frames?: number;
 }> {
+  if (opts.signal?.aborted) return { ok: false, message: "已取消" };
   const token = bridgeToken();
   try {
     const res = await fetch(`${BRIDGE}/host/local-video-generate`, {
@@ -224,10 +230,30 @@ export async function generateVideoLocalViaHost(opts: {
         fps: opts.fps ?? 7,
         seed: opts.seed ?? 0,
         out_path: opts.out_path || "",
+        async: true,
         token,
       }),
     });
     const data = await res.json();
+    if (data?.job?.job_id) {
+      const done = await awaitGeneration(String(data.job.job_id), {
+        signal: opts.signal,
+        onProgress: opts.onProgress,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (done.status === "cancelled") return { ok: false, message: "已取消" };
+      if (done.status !== "done") {
+        return { ok: false, message: String(done.error || "本地视频生成失败") };
+      }
+      const result = (done.result || {}) as Record<string, unknown>;
+      return {
+        ok: true,
+        message: String(result.message || "本地视频生成完成"),
+        video_url: String(result.video_url || ""),
+        video_path: String(result.video_path || result.path || ""),
+        frames: Number(result.frames || 0),
+      };
+    }
     return {
       ok: Boolean(data.ok),
       message: String(data.message || ""),
@@ -236,6 +262,9 @@ export async function generateVideoLocalViaHost(opts: {
       frames: Number(data.frames || 0),
     };
   } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return { ok: false, message: "已取消" };
+    }
     return { ok: false, message: `本地视频生成请求失败：${String(e)}` };
   }
 }
@@ -274,8 +303,13 @@ export async function generateVideoUnified(opts: {
   route_used?: string;
   /** 实际尝试顺序（可解释，R9） */
   chain_tried?: string[];
+  /** 产物落盘情况（云端任务终态回传；本地生成无此字段） */
+  artifact?: GenJob["artifact"];
 }> {
   const { channel_id, model } = opts.parsed;
+  const cancelled = { ok: false, message: "已取消", video_url: "", video_path: "" };
+  const signal = opts.awaitOpts?.signal;
+  if (signal?.aborted) return cancelled;
 
   // ── 自动双路：执行层裁顺序，本地/云端依次尝试 ──
   if (channel_id === AUTO_CHANNEL_ID) {
@@ -290,6 +324,7 @@ export async function generateVideoUnified(opts: {
     const tried: string[] = [];
     let lastError = "";
     for (const hop of chain) {
+      if (signal?.aborted) return { ...cancelled, chain_tried: tried };
       if (hop === "local") {
         tried.push("local");
         const lr = await generateVideoLocalViaHost({
@@ -300,7 +335,13 @@ export async function generateVideoUnified(opts: {
           seconds: Math.max(1, Math.min(4, opts.duration || 2)),
           fps: 7,
           seed: 0,
+          signal: opts.awaitOpts?.signal,
+          onProgress: opts.awaitOpts?.onProgress,
+          timeoutMs: opts.awaitOpts?.timeoutMs,
         });
+        if (signal?.aborted || (!lr.ok && lr.message === "已取消")) {
+          return { ...cancelled, chain_tried: tried };
+        }
         if (lr.ok) {
           return {
             ok: true,
@@ -330,6 +371,9 @@ export async function generateVideoUnified(opts: {
         quality: opts.quality,
         awaitOpts: opts.awaitOpts,
       });
+      if (signal?.aborted || (!res.ok && res.message === "已取消")) {
+        return { ...cancelled, chain_tried: tried };
+      }
       if (res.ok) {
         return {
           ok: true,
@@ -338,6 +382,7 @@ export async function generateVideoUnified(opts: {
           video_path: String(res.video_path || ""),
           route_used: "cloud",
           chain_tried: tried,
+          ...(res.artifact ? { artifact: res.artifact } : {}),
         };
       }
       lastError = String(res.message || "云端失败");
@@ -371,6 +416,9 @@ export async function generateVideoUnified(opts: {
       seconds: Math.max(1, Math.min(4, opts.duration || 2)),
       fps: 7,
       seed: 0,
+      signal: opts.awaitOpts?.signal,
+      onProgress: opts.awaitOpts?.onProgress,
+      timeoutMs: opts.awaitOpts?.timeoutMs,
     });
     return {
       ok: lr.ok,
@@ -400,5 +448,6 @@ export async function generateVideoUnified(opts: {
     message: String(res.message || ""),
     video_url: String(res.video_url || ""),
     video_path: String(res.video_path || ""),
+    ...(res.artifact ? { artifact: res.artifact } : {}),
   };
 }

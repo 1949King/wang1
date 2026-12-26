@@ -258,9 +258,12 @@ describe("generateImageViaHost 异步任务化", () => {
 
   it("signal 取消 → {ok:false, message:'已取消'}，并调用后端 cancel", async () => {
     const urls: string[] = [];
+    const ctrl = new AbortController();
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       urls.push(url);
       if (url.includes("/host/generation/submit")) {
+        // 用户在任务提交后、轮询前取消：runGeneration 应通知后端 cancel。
+        ctrl.abort();
         return jsonRes({ ok: true, job: makeJob({ status: "queued" }) });
       }
       if (url.includes("/host/generation/cancel")) {
@@ -269,8 +272,6 @@ describe("generateImageViaHost 异步任务化", () => {
       return jsonRes({ ok: true, job: makeJob({ status: "running" }) });
     }));
 
-    const ctrl = new AbortController();
-    ctrl.abort();
     const res = await generateImageViaHost({
       prompt: "x",
       awaitOpts: { signal: ctrl.signal, maxAttempts: 1 },

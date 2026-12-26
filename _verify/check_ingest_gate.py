@@ -40,6 +40,8 @@ sys.path.insert(0, ROOT)
 GATE_REL = "app/core/ingest_gate.py"
 EDITOR_REL = "app/modules/lego/editor_module.py"
 MIXIN_REL = "app/modules/lego/editor_ai_process_mixin.py"
+# 2026-12-13：整条替换实现迁出宿主到 mixin（宿主受体积守卫只许减不许增），本守卫跟源码搬家
+WRITE_REL = "app/core/timeline_tx.py"
 
 problems = []
 
@@ -170,9 +172,10 @@ def check_wiring() -> None:
     elif params["enforce_gate"].default is not True:
         _fail("⑥ enforce_gate 缺省不是 True（默认应受治理）")
 
-    src = _read(EDITOR_REL)
+    host_src = _read(EDITOR_REL)
+    src = _read(WRITE_REL)
     start = src.find("def agent_replace_timeline_clips")
-    end = src.find("def agent_apply_storyboard_durations", start)
+    end = src.find("def _snapshot_timeline_state", start)
     body = src[start:end] if end > start else ""
     if "_gate_before_ingest" not in body:
         _fail("⑥ 写入口未调用闸门（空接线）")
@@ -186,7 +189,7 @@ def check_wiring() -> None:
     # 宿主受体积守卫：判定薄壳必须在 mixin。
     # 判据是「**定义**是否写进宿主」而不是「名字是否出现」——调用点必然
     # 出现该名字（本守卫首跑即因此误报）。
-    if "def _gate_before_ingest" in src:
+    if "def _gate_before_ingest" in host_src:
         _fail("⑥ 闸门实现写进了 editor_module（受体积守卫，须外置到 mixin）")
     mixin = _read(MIXIN_REL)
     if "def _gate_before_ingest" not in mixin:

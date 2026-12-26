@@ -48,6 +48,13 @@ export type GenJob = {
   queue_ms: number;
   cancellable: boolean;
   result: Record<string, unknown> | null;
+  /** 产物落盘情况（后端校验后写入；旧任务无此字段） */
+  artifact?: {
+    kind: "local" | "inline" | "remote" | "none";
+    paths?: string[];
+    verified?: boolean | null;
+    detail?: string;
+  } | null;
   meta: Record<string, unknown>;
 };
 
@@ -159,35 +166,32 @@ export type AwaitOptions = {
 export async function awaitGeneration(jobId: string, opts: AwaitOptions = {}): Promise<GenJob> {
   const { onProgress, signal, timeoutMs = 15 * 60 * 1000 } = opts;
   const t0 = Date.now();
-  let last: GenJob | null = null;
-
   for (;;) {
     if (signal?.aborted) {
       await cancelGeneration(jobId);
       throw new DOMException("已取消", "AbortError");
     }
     const job = await getGenerationJob(jobId);
-    last = job;
     onProgress?.(job);
     if (isTerminal(job.status)) return job;
+    if (signal?.aborted) continue;
     if (Date.now() - t0 > timeoutMs) {
       throw new Error(`等待生成结果超时（${Math.round(timeoutMs / 1000)}s），任务仍在后台运行`);
     }
     await sleep(pollDelay(Date.now() - t0), signal);
   }
-  // eslint-disable-next-line no-unreachable
-  return last as GenJob;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
     const t = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
       clearTimeout(t);
-      reject(new DOMException("已取消", "AbortError"));
+      resolve(); // 由上层循环通知后端，再结束本地等待
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
@@ -199,6 +203,7 @@ export async function runGeneration(
   payload: Record<string, unknown>,
   opts: AwaitOptions & { label?: string; maxAttempts?: number } = {},
 ): Promise<{ job: GenJob; result: Record<string, unknown> }> {
+  if (opts.signal?.aborted) throw new DOMException("已取消", "AbortError");
   const submitted = await submitGeneration(kind, payload, {
     label: opts.label,
     maxAttempts: opts.maxAttempts,
@@ -224,6 +229,8 @@ export type PoolItem<P> = {
   elapsed_ms: number;
   attempts: number;
   error: string;
+  /** 终态产物落盘情况（done 时由 final.artifact 回填） */
+  artifact?: GenJob["artifact"];
   job_id: string;
   result: Record<string, unknown> | null;
 };
@@ -294,6 +301,8 @@ export async function runGenerationPool<P extends Record<string, unknown>>(
         if (final.status === "done") {
           item.status = "done";
           item.result = final.result;
+          // 产物落盘情况一并回传：卡片据此显示「已保存 / 仅内联 / 无落盘」
+          item.artifact = final.artifact ?? null;
           item.progress = final.progress;
         } else {
           item.status = final.status;

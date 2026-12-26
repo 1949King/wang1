@@ -1,4 +1,4 @@
-﻿; 拾光剪影完整 Windows 安装器（Inno Setup 6.5+）
+﻿﻿; 拾光剪影完整 Windows 安装器（Inno Setup 6.5+）
 ; 由 scripts/build_release.py 注入版本、源码目录与输出目录。
 #ifndef APP_VERSION
   #error APP_VERSION must be supplied by build_release.py

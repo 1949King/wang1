@@ -302,10 +302,10 @@ class AuthDatabase:
             conn = self._get_conn()
             cursor = conn.cursor()
             cursor.execute('''
-                UPDATE users SET phone=?, email=?, nickname=?, last_login=?, is_vip=?, vip_expire=?
+                UPDATE users SET phone=?, email=?, nickname=?, last_login=?, is_vip=?, vip_expire=?, password_hash=?
                 WHERE id=?
             ''', (user.phone, user.email, user.nickname, user.last_login, 
-                  int(user.is_vip), user.vip_expire, user.id))
+                  int(user.is_vip), user.vip_expire, user.password_hash, user.id))
             conn.commit()
             return True
         except Exception as e:
@@ -577,7 +577,16 @@ class AuthService:
         
         if self._db.get_user_by_email(email):
             return False, "该邮箱已注册"
-        
+
+        try:
+            from .email_service import email_service
+            verify_ok, verify_msg = email_service.verify_code(email, code)
+            if not verify_ok:
+                return False, verify_msg
+        except Exception as e:
+            logger.warning("邮箱验证码校验失败: %s", e)
+            return False, "验证码校验失败"
+
         user = User(
             id=str(uuid.uuid4()),
             email=email,

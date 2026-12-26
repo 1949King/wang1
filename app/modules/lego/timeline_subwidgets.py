@@ -13,7 +13,7 @@ import logging
 import threading
 import weakref
 
-from PySide6.QtCore import Qt, Signal, QPoint
+from PySide6.QtCore import QObject, Qt, Signal, Slot, QPoint
 from PySide6.QtGui import (
     QFont, QColor, QPainter, QPen, QBrush, QFontMetrics,
     QPolygon, QPixmap, QImage,
@@ -390,6 +390,15 @@ class TimeRuler(QWidget):
             self.clicked.emit(t)
 
 
+class _AgentMarkerRelay(QObject):
+    """总线在发送线程同步回调；由 Qt 将快照交给标记层所在的 GUI 线程。"""
+
+    updated = Signal(object)
+
+    def receive(self, event):
+        self.updated.emit([dict(marker) for marker in event.data.get("markers", [])])
+
+
 class TimelineMarkerLayer(QWidget):
     """时间轴标记层 - 叠加显示高光区域和线性补帧节点"""
 
@@ -415,13 +424,14 @@ class TimelineMarkerLayer(QWidget):
             highlight_preview_manager.interpolation_markers_updated.connect(self.set_interpolation_markers)
         except Exception as e:
             logger.debug("连接高光预览管理器失败: %s", e)
-        # P1-C: 连接 EventBus 接收 Agent 反馈标记
-        try:
-            from app.modules.lego.core import EventBus, EventType
-            bus = EventBus.get_instance()
-            bus.subscribe(EventType.AGENT_MARKERS_UPDATED, self._on_agent_markers_updated)
-        except Exception as e:
-            logger.debug("连接 EventBus Agent 标记失败: %s", e)
+        from .core import EventBus, EventType
+        bus = EventBus.get_instance()
+        topic = EventType.AGENT_MARKERS_UPDATED
+        # 总线强持有 relay，不持有控件。销毁时退订；已复制的在途回调也不再访问控件。
+        relay = _AgentMarkerRelay()
+        relay.updated.connect(self.set_agent_feedback_markers)
+        bus.on(topic, relay.receive)
+        self.destroyed.connect(lambda: bus.off(topic, relay.receive))
 
     def set_highlights(self, highlights):
         """设置高光片段列表"""
@@ -435,6 +445,7 @@ class TimelineMarkerLayer(QWidget):
 
     # ── P1-C: Agent 反馈标记 ──
 
+    @Slot(object)
     def set_agent_feedback_markers(self, markers: list):
         """整体替换 Agent 反馈标记列表（EventBus 回调入口）。"""
         self._agent_feedback_markers = list(markers or [])
@@ -449,14 +460,6 @@ class TimelineMarkerLayer(QWidget):
         """清空所有 Agent 反馈标记。"""
         self._agent_feedback_markers = []
         self.update()
-
-    def _on_agent_markers_updated(self, event):
-        """EventBus: AGENT_MARKERS_UPDATED 事件回调。"""
-        try:
-            markers = event.data.get("markers", []) if event else []
-            self.set_agent_feedback_markers(markers)
-        except Exception as e:
-            logger.debug("TimelineMarkerLayer._on_agent_markers_updated 失败: %s", e)
 
     def set_zoom(self, zoom):
         """设置缩放比例"""
@@ -950,6 +953,8 @@ class TrackViewport(QWidget):
             playhead_x = parent._track_playhead.x()
             if abs(event.pos().x() - playhead_x) <= 5:
                 self._is_dragging_playhead = True
+                if hasattr(parent, "clear_preview_hover"):
+                    parent.clear_preview_hover()
                 event.accept()
                 return
             self._is_dragging_playhead = False
@@ -982,9 +987,17 @@ class TrackViewport(QWidget):
                 parent._update_razor_hover(event.globalPosition().toPoint())
             except Exception:
                 pass
+        elif hasattr(parent, "update_preview_hover"):
+            parent.update_preview_hover(event.globalPosition().toPoint())
         super().mouseMoveEvent(event)
     
     def mouseReleaseEvent(self, event):
         """处理鼠标释放事件"""
         self._is_dragging_playhead = False
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        parent = self._parent_widget
+        if parent is not None and hasattr(parent, "clear_preview_hover"):
+            parent.clear_preview_hover()
+        super().leaveEvent(event)

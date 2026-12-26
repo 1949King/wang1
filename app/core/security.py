@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import hashlib
+import hmac
 import time
 import random
 import secrets
@@ -19,6 +20,7 @@ import logging
 from .exceptions import SecurityError, ErrorCode
 
 logger = logging.getLogger(__name__)
+_SESSION_TOKEN_SECRET = secrets.token_bytes(32)
 
 
 class SecurityLevel(Enum):
@@ -127,6 +129,9 @@ class PathSecurityChecker:
         try:
             # 基础安全检查
             self._check_basic_security(result)
+            if any(os.path.normcase(result.normalized_path) == os.path.normcase(os.path.abspath(p))
+                   for p in self._blocked_paths):
+                result.errors.append("文件路径已被阻止")
             
             # 路径遍历检查
             self._check_path_traversal(result)
@@ -186,6 +191,16 @@ class PathSecurityChecker:
         except Exception as e:
             logger.warning(f"路径标准化失败: {e}")
             return file_path
+
+    @staticmethod
+    def _is_within(path: str, base_dir: str) -> bool:
+        """使用 normcase + commonpath 判断目录包含，防止前缀与大小写绕过。"""
+        try:
+            path_n = os.path.normcase(os.path.abspath(path))
+            base_n = os.path.normcase(os.path.abspath(base_dir))
+            return os.path.commonpath([path_n, base_n]) == base_n
+        except (ValueError, OSError):
+            return False
     
     def _check_basic_security(self, result: PathSecurityResult):
         """基础安全检查"""
@@ -212,7 +227,7 @@ class PathSecurityChecker:
         # 检查标准化后的路径是否仍在允许范围内
         if self.allowed_base_dirs:
             is_allowed = any(
-                result.normalized_path.startswith(base_dir)
+                self._is_within(result.normalized_path, base_dir)
                 for base_dir in self.allowed_base_dirs
             )
             
@@ -224,7 +239,7 @@ class PathSecurityChecker:
     def _check_system_directories(self, result: PathSecurityResult):
         """检查系统关键目录"""
         for sys_dir in self.SYSTEM_DIRECTORIES:
-            if result.normalized_path.startswith(sys_dir):
+            if self._is_within(result.normalized_path, sys_dir):
                 result.errors.append(f"尝试访问系统关键目录: {sys_dir}")
     
     def _check_allowed_directories(self, result: PathSecurityResult):
@@ -233,7 +248,7 @@ class PathSecurityChecker:
             return
         
         is_allowed = any(
-            result.normalized_path.startswith(base_dir)
+            self._is_within(result.normalized_path, base_dir)
             for base_dir in self.allowed_base_dirs
         )
         
@@ -838,15 +853,24 @@ class SecureToken:
         """生成会话令牌"""
         timestamp = str(int(time.time()))
         token = secrets.token_hex(16)
-        return f"{timestamp}.{token}"
+        sig = hmac.new(
+            _SESSION_TOKEN_SECRET, f"{timestamp}.{token}".encode(), hashlib.sha256
+        ).hexdigest()
+        return f"{timestamp}.{token}.{sig}"
     
     @staticmethod
     def verify_session_token(token: str, max_age: int = 86400) -> bool:
         """验证会话令牌"""
         try:
-            timestamp_str, _ = token.split('.', 1)
+            timestamp_str, nonce, sig = token.split('.', 2)
             timestamp = int(timestamp_str)
-            return (time.time() - timestamp) < max_age
+            age = time.time() - timestamp
+            if not (0 <= age < max_age):
+                return False
+            expected = hmac.new(
+                _SESSION_TOKEN_SECRET, f"{timestamp}.{nonce}".encode(), hashlib.sha256
+            ).hexdigest()
+            return hmac.compare_digest(sig, expected)
         except Exception as e:
             logger.debug(f"[Security] 验证会话令牌失败: {e}")
             return False
@@ -937,7 +961,8 @@ def check_file_path_safe(file_path: str,
     Raises:
         SecurityError: 路径不安全时抛出
     """
-    checker = get_security_checker(allowed_base_dirs)
+    checker = (PathSecurityChecker(allowed_base_dirs=allowed_base_dirs)
+               if allowed_base_dirs is not None else get_security_checker())
     result = checker.check_path(file_path)
     
     if not result.is_safe:
@@ -964,7 +989,8 @@ def sanitize_file_path(file_path: str,
     Raises:
         SecurityError: 路径不安全时抛出
     """
-    checker = get_security_checker(allowed_base_dirs)
+    checker = (PathSecurityChecker(allowed_base_dirs=allowed_base_dirs)
+               if allowed_base_dirs is not None else get_security_checker())
     result = checker.check_path(file_path)
     
     if not result.is_safe:

@@ -945,16 +945,18 @@ class TeamQuickPanel(QFrame):
     def _pair(self, code: str, addr: str, name: str) -> None:
         self._say("正在用码加入…")
         base = addr if "://" in addr else "http://" + addr
-        self._call("POST", base.rstrip("/") + "/team/pair", self._on_joined,
+        base = base.rstrip("/")
+        self._call("POST", base + "/team/pair", lambda r, b=base: self._on_joined(r, b),
                    body={"name": name, "code": code})
 
     def _join_direct(self, addr: str, name: str) -> None:
         self._say("正在加入…（这条路径不凭码，进去是「只看」身份）")
         base = addr if "://" in addr else "http://" + addr
-        self._call("POST", base.rstrip("/") + "/team/join", self._on_joined,
+        base = base.rstrip("/")
+        self._call("POST", base + "/team/join", lambda r, b=base: self._on_joined(r, b),
                    body={"name": name})
 
-    def _on_joined(self, res: Dict[str, Any]) -> None:
+    def _on_joined(self, res: Dict[str, Any], fallback_address: str = "") -> None:
         if not res.get("ok"):
             self._say(str(res.get("message") or "加入失败"), bad=True)
             return
@@ -963,7 +965,7 @@ class TeamQuickPanel(QFrame):
         if not token:
             self._say("加入了但对方没给令牌，原因未知", bad=True)
             return
-        addr = str(d.get("address") or "")
+        addr = str(d.get("address") or fallback_address or "").rstrip("/")
         cred = {
             "token": token,
             "address": addr,

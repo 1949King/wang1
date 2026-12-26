@@ -14,9 +14,8 @@ import tempfile
 from typing import Any, Optional, Protocol
 
 logger = logging.getLogger(__name__)
-
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import Qt, QObject, Signal
     from PySide6.QtWidgets import (
         QCheckBox,
         QComboBox,
@@ -41,6 +40,45 @@ except Exception:  # pragma: no cover
     Qt = None  # type: ignore
     QComboBox = QSpinBox = QDoubleSpinBox = QLineEdit = None  # type: ignore
     QDialog = QDialogButtonBox = None  # type: ignore
+
+
+class _SubtitleResultRelay(QObject):
+    """把后台字幕识别结果排队回 GUI 线程，再统一改字幕模型。"""
+    ready = Signal(object)
+
+    def __init__(self, editor: Any):
+        super().__init__(editor if isinstance(editor, QObject) else None)
+        self._editor = editor
+        self.ready.connect(self._apply)
+
+    def _apply(self, payload: object) -> None:
+        editor = self._editor
+        try:
+            segments, start_t = payload  # type: ignore[misc]
+            if getattr(editor, "_ai_subtitle_cancel", False):
+                return
+            if hasattr(editor._subtitle_manager, "subtitles"):
+                editor._subtitle_manager.subtitles.clear()
+            count = 0
+            for seg in segments:
+                text = getattr(seg, "text", "") if hasattr(seg, "text") else str(seg)
+                rel_s = float(getattr(seg, "start_time", 0) or 0)
+                rel_e = float(getattr(seg, "end_time", 0) or 0)
+                abs_s = start_t + rel_s
+                abs_e = start_t + rel_e
+                if abs_e <= abs_s:
+                    abs_e = abs_s + 0.5
+                text = (text or "").strip()
+                if text:
+                    editor._subtitle_manager.create_subtitle(text, abs_s, abs_e)
+                    count += 1
+            editor._project_dirty = True
+            editor._subtitle_generated_signal.emit(count)
+        except Exception as e:
+            logger.exception("AI字幕结果写入失败")
+            editor._emit_ai_fail(f"字幕生成失败: {e}")
+        finally:
+            editor._ai_subtitle_running = False
 
 
 class _SubtitlePanelHost(Protocol):
@@ -1078,6 +1116,14 @@ def generate_ai_subtitles(editor: _SubtitlePanelHost) -> None:
             from core.subtitle_manager import SubtitleManager
         editor._subtitle_manager = SubtitleManager()
 
+    if getattr(editor, "_ai_subtitle_running", False):
+        QMessageBox.information(editor, "AI字幕", "AI字幕正在生成中，请稍候。")
+        return
+    editor._ai_subtitle_running = True
+    editor._ai_subtitle_cancel = False
+    relay = _SubtitleResultRelay(editor)
+    editor._ai_subtitle_relay = relay
+
     if hasattr(editor, "_ai_task_label"):
         editor._ai_task_label.setText("任务: AI字幕生成中...")
         editor._ai_task_label.setStyleSheet("color:#f59e0b;font-size:10px;font-weight:600;")
@@ -1089,6 +1135,8 @@ def generate_ai_subtitles(editor: _SubtitlePanelHost) -> None:
     out_p = float(clip.get("out_point", 0) or 0)
     start_t = float(clip.get("start_time", 0) or 0)
     clip_dur = (out_p - in_p) if out_p > in_p + 0.05 else 0.0
+
+    state = {"handoff": False}
 
     def do_generate():
         audio_path = None
@@ -1187,25 +1235,10 @@ def generate_ai_subtitles(editor: _SubtitlePanelHost) -> None:
                 return
 
             editor._emit_ai_progress(92, "正在写入字幕...")
-            if hasattr(editor._subtitle_manager, "subtitles"):
-                editor._subtitle_manager.subtitles.clear()
-
-            subtitle_count = 0
-            for seg in segments:
-                text = getattr(seg, "text", "") if hasattr(seg, "text") else str(seg)
-                rel_s = float(getattr(seg, "start_time", 0) or 0)
-                rel_e = float(getattr(seg, "end_time", 0) or 0)
-                abs_s = start_t + rel_s
-                abs_e = start_t + rel_e
-                if abs_e <= abs_s:
-                    abs_e = abs_s + 0.5
-                text = (text or "").strip()
-                if text:
-                    editor._subtitle_manager.create_subtitle(text, abs_s, abs_e)
-                    subtitle_count += 1
-
-            editor._project_dirty = True
-            editor._subtitle_generated_signal.emit(subtitle_count)
+            if getattr(editor, "_ai_subtitle_cancel", False):
+                return
+            state["handoff"] = True
+            relay.ready.emit((segments, start_t))
         except subprocess.TimeoutExpired:
             editor._emit_ai_fail("处理超时，请检查视频文件大小")
         except Exception as e:
@@ -1217,5 +1250,7 @@ def generate_ai_subtitles(editor: _SubtitlePanelHost) -> None:
                     os.remove(audio_path)
                 except Exception as e:
                     logger.debug("清理AI字幕临时音频文件失败: %s", e)
+            if not state["handoff"]:
+                editor._ai_subtitle_running = False
 
     threading.Thread(target=do_generate, daemon=True).start()

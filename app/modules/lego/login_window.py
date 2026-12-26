@@ -11,11 +11,16 @@ from PySide6.QtWidgets import (
     QMessageBox, QCheckBox, QTabWidget, QTableWidget,
     QTableWidgetItem, QHeaderView, QDialog, QApplication
 )
+import logging
+import threading
+
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QColor, QPainter, QLinearGradient
 
 from .auth import AuthService, DeviceFingerprint
 from .email_service import email_service
+
+logger = logging.getLogger(__name__)
 
 
 class ModernLineEdit(QLineEdit):
@@ -117,6 +122,7 @@ class LogoWidget(QWidget):
 
 
 class LoginWidget(QWidget):
+    _login_result_signal = Signal(object)
     """登录面板"""
     
     login_success = Signal()
@@ -226,20 +232,7 @@ class LoginWidget(QWidget):
             self._show_error("请输入密码")
             return
         
-        self._phone_login_btn.setText("登录中...")
-        self._phone_login_btn.setEnabled(False)
-        
-        success, message = self._auth.login_with_phone(phone, password)
-        
-        if success:
-            if self._remember_check.isChecked():
-                self._auth.save_session()
-            self._show_success(message)
-            self.login_success.emit()
-        else:
-            self._show_error(message)
-            self._phone_login_btn.setText("登 录")
-            self._phone_login_btn.setEnabled(True)
+        self._start_login_async("phone", phone, password)
     
     def _do_email_login(self):
         email = self._email_input.text().strip()
@@ -252,20 +245,46 @@ class LoginWidget(QWidget):
             self._show_error("请输入密码")
             return
         
-        self._email_login_btn.setText("登录中...")
-        self._email_login_btn.setEnabled(False)
-        
-        success, message = self._auth.login_with_email(email, password)
-        
-        if success:
+        self._start_login_async("email", email, password)
+
+    def _start_login_async(self, kind: str, identifier: str, password: str):
+        if getattr(self, "_login_running", False):
+            return
+        self._login_running = True
+        self._login_pending_kind = kind
+        btn = self._phone_login_btn if kind == "phone" else self._email_login_btn
+        btn.setText("登录中...")
+        btn.setEnabled(False)
+        if not getattr(self, "_login_signal_ready", False):
+            self._login_result_signal.connect(self._on_login_finished)
+            self._login_signal_ready = True
+        signal = self._login_result_signal
+
+        def _work():
+            try:
+                if kind == "phone":
+                    success, message = self._auth.login_with_phone(identifier, password)
+                else:
+                    success, message = self._auth.login_with_email(identifier, password)
+            except Exception as e:
+                success, message = False, str(e)
+            signal.emit({"success": bool(success), "message": str(message)})
+
+        threading.Thread(target=_work, daemon=True, name="login").start()
+
+    def _on_login_finished(self, result: dict):
+        self._login_running = False
+        kind = getattr(self, "_login_pending_kind", "phone")
+        btn = self._phone_login_btn if kind == "phone" else self._email_login_btn
+        if result.get("success"):
             if self._remember_check.isChecked():
                 self._auth.save_session()
-            self._show_success(message)
+            self._show_success(result.get("message", ""))
             self.login_success.emit()
         else:
-            self._show_error(message)
-            self._email_login_btn.setText("登 录")
-            self._email_login_btn.setEnabled(True)
+            self._show_error(result.get("message", "登录失败"))
+            btn.setText("登 录")
+            btn.setEnabled(True)
     
     def _show_error(self, message: str):
         QMessageBox.warning(self, "登录失败", message)
@@ -275,6 +294,7 @@ class LoginWidget(QWidget):
 
 
 class RegisterWidget(QWidget):
+    _email_code_signal = Signal(bool, str)
     """注册面板"""
     
     register_success = Signal()
@@ -428,12 +448,36 @@ class RegisterWidget(QWidget):
         if not email:
             self._show_error("请输入邮箱")
             return
-        
-        success, message = email_service.send_verification_code(email)
+        if getattr(self, "_email_code_sending", False):
+            return
+        self._email_code_sending = True
+        if not getattr(self, "_email_code_signal_ready", False):
+            self._email_code_signal.connect(self._on_email_code_sent)
+            self._email_code_signal_ready = True
+        try:
+            self._reg_email_send_code_btn.setEnabled(False)
+        except Exception:
+            logger.debug("禁用邮箱验证码按钮失败", exc_info=True)
+
+        def _work():
+            try:
+                success, message = email_service.send_verification_code(email)
+            except Exception as e:
+                success, message = False, str(e)
+            self._email_code_signal.emit(bool(success), str(message))
+
+        threading.Thread(target=_work, daemon=True, name="email-code").start()
+
+    def _on_email_code_sent(self, success: bool, message: str):
+        self._email_code_sending = False
         if success:
             self._start_email_code_timer()
             QMessageBox.information(self, "提示", message)
         else:
+            try:
+                self._reg_email_send_code_btn.setEnabled(True)
+            except Exception:
+                logger.debug("恢复邮箱验证码按钮失败", exc_info=True)
             self._show_error(message)
     
     def _start_phone_code_timer(self):
@@ -517,12 +561,6 @@ class RegisterWidget(QWidget):
             return
         if password != password2:
             self._show_error("两次密码不一致")
-            return
-        
-        # 验证邮箱验证码
-        verify_success, verify_message = email_service.verify_code(email, code)
-        if not verify_success:
-            self._show_error(verify_message)
             return
         
         self._reg_email_btn.setText("注册中...")
@@ -862,7 +900,7 @@ class ActivationWindow(QWidget):
         code_label.setStyleSheet("font-size: 13px; color: #ffffff;")
         code_layout.addWidget(code_label)
         
-        self._code_input = ModernLineEdit("请输入16位激活码")
+        self._code_input = ModernLineEdit("请输入20位激活码（5段，用-分隔）")
         code_layout.addWidget(self._code_input)
         
         layout.addLayout(code_layout)
@@ -887,19 +925,22 @@ class ActivationWindow(QWidget):
             QMessageBox.warning(self, "激活失败", "请输入激活码")
             return
         
-        if len(code) != 16:
-            QMessageBox.warning(self, "激活失败", "激活码格式不正确，请输入16位激活码")
+        if len(code) != 20:
+            QMessageBox.warning(self, "激活失败", "激活码格式不正确，请输入20位激活码")
             return
         
         # 调用真实激活逻辑
         self._activate_btn.setText("激活中...")
         self._activate_btn.setEnabled(False)
-        QApplication.processEvents()
-        
         try:
             from .license_manager import LicenseManager
             lm = LicenseManager()
-            success, msg = lm.verify_activation_code(code)
+            user = getattr(self._auth, "current_user", None)
+            success, msg = lm.validate_activation_code(
+                code,
+                getattr(user, "nickname", "") or "",
+                getattr(user, "email", "") or "",
+            )
             if success:
                 QMessageBox.information(self, "激活成功", msg or "授权激活成功！")
                 self.activation_success.emit()

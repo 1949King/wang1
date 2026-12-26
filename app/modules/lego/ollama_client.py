@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import logging
 
 logger = logging.getLogger(__name__)
+_OLLAMA_CONFIG_LOCK = threading.RLock()
 
 
 @dataclass
@@ -437,14 +438,16 @@ class OllamaClient:
                     self._config.timeout = int(data["timeout"])
                 if "active_model" in data:
                     self._active_model = data["active_model"]
-        except Exception:
-            # 配置文件损坏时静默忽略，使用默认配置
-            pass
+        except Exception as e:
+            logger.warning("读取 Ollama 配置失败，使用默认值: %s", e)
 
     def save_config(self, host: str = None, port: int = None, timeout: int = None, active_model: str = None):
         """保存配置到 data/ollama_config.json（增量更新）。"""
         try:
             if host is not None:
+                host = str(host).strip()
+                if host and not host.startswith(("http://", "https://")):
+                    host = "http://" + host
                 self._config.host = host
             if port is not None:
                 self._config.port = port
@@ -461,8 +464,11 @@ class OllamaClient:
             if hasattr(self, '_active_model') and self._active_model:
                 data["active_model"] = self._active_model
 
-            with open(self._config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            with _OLLAMA_CONFIG_LOCK:
+                tmp = self._config_file + ".tmp"
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self._config_file)
         except Exception as e:
             logger.error(f"保存 Ollama 配置失败: {e}")
     

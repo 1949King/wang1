@@ -1,11 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
   SCENE_SPEC_VERSION,
+  SCENE_LIMITS,
   stageStateToSceneSpec,
   sceneSpecToStageState,
   normalizeSceneSpec,
   diffSceneSpec,
   applyScenePatch,
+  mergeSceneSpec,
   parseAssetId,
   assetIdForActor,
   type SceneSpec,
@@ -14,7 +16,7 @@ import type { StageActor, StageCamera } from "./Stage3D";
 
 function sampleState() {
   const actors: StageActor[] = [
-    { id: "a_1", name: "角色 A", kind: "actor", color: "#3b82f6", position: [0, 0, 1], rotationY: Math.PI / 2, scale: 1, variant: "male_std", hairStyle: "short" },
+    { id: "a_1", name: "角色 A", kind: "actor", color: "#3b82f6", position: [0, 0, 1], rotationY: Math.PI / 2, scale: 1, variant: "male_std", hairStyle: "short", route: { points: [[0, 0, 1], [1.5, 0, 1.5]], shape: "smooth", speed: "uniform", playing: true, loop: false } },
     { id: "m_wall", name: "墙体", kind: "model", modelId: "wall", assetId: "model:wall", color: "#e2e8f0", position: [0, 0, -2], rotationY: 0, scale: 1 },
     { id: "m_box", name: "板", kind: "model", modelId: "panel", color: "#d7dde6", position: [3, 0, 0], rotationY: 0, scale: 1, dims: [3, 2, 0.2] },
     { id: "p_chair", name: "椅子", kind: "chair", color: "#9b7653", position: [-2, 0, 0], rotationY: 0, scale: 1 },
@@ -30,6 +32,7 @@ function sampleState() {
     activeCamId: "cam_1",
     lightPreset: "neutral",
     groundPreset: "studio-dark",
+    envEquirect: "data:image/png;base64,AAAA",
   };
 }
 
@@ -63,6 +66,9 @@ describe("SceneSpec v0.1 · 映射与轮转", () => {
     expect((back.actors[1] as StageActor).modelId).toBe("wall");
     expect((back.actors[2] as StageActor).dims).toEqual([3, 2, 0.2]);
     expect(back.actors[3].kind).toBe("chair");
+    expect(back.actors[0].route).toMatchObject({ shape: "smooth", speed: "uniform", loop: false, playing: false });
+    expect(back.actors[0].route?.points).toEqual([[0, 0, 1], [1.5, 0, 1.5]]);
+    expect(back.envEquirect).toBe("data:image/png;base64,AAAA");
     expect(back.cameras[0].pathPoints?.[0].pos).toEqual([0, 1.6, 4.5]);
     expect(back.cameras[0].pathDuration).toBe(3000);
     const spec2 = stageStateToSceneSpec(back);
@@ -244,5 +250,186 @@ describe("SceneSpec v0.1 · diff / patch 原子应用", () => {
     expect(parseAssetId("character:hero-1")).toEqual({ kind: "actor", characterId: "hero-1" });
     expect(assetIdForActor({ id: "x", name: "角色", kind: "actor", assetId: "character:hero-1", color: "#fff", position: [0, 0, 0], rotationY: 0, scale: 1 })).toBe("character:hero-1");
     expect(assetIdForActor({ id: "x", name: "x", kind: "model", modelId: "cube", color: "#fff", position: [0, 0, 0], rotationY: 0, scale: 1 })).toBe("model:cube");
+  });
+});
+
+describe("SceneSpec v0.1 · 路线与环境全景（A3）", () => {
+  it("route 只允许角色实体：模型带 route 给 warning 并忽略", () => {
+    const norm = normalizeSceneSpec({
+      schemaVersion: "0.1",
+      entities: [{ id: "m1", assetId: "model:cube", route: { points: [[0, 0, 0]] } }],
+    });
+    expect(norm.errors).toEqual([]);
+    expect(norm.warnings.some((w) => w.code === "ROUTE_IGNORED")).toBe(true);
+    expect(norm.scene.entities[0].route).toBeUndefined();
+  });
+
+  it("坏路线点逐条丢弃；没有有效点丢弃整条；超上限截断", () => {
+    const norm = normalizeSceneSpec({
+      schemaVersion: "0.1",
+      entities: [{
+        id: "a1",
+        assetId: "humanoid:male_std:none",
+        route: { points: [[0, 0, 0], "bad", [600, 0, 0]], shape: "polyline", speed: "custom", loop: "yes" },
+      }],
+    });
+    expect(norm.errors).toEqual([]);
+    expect(norm.warnings.filter((w) => w.code === "INVALID_ROUTE_POINT")).toHaveLength(1);
+    expect(norm.warnings.filter((w) => w.code === "ROUTE_POINT_OUT_OF_RANGE")).toHaveLength(1);
+    expect(norm.warnings.some((w) => w.code === "INVALID_ROUTE_LOOP")).toBe(true);
+    expect(norm.scene.entities[0].route).toMatchObject({ shape: "polyline", speed: "custom", loop: true });
+    expect(norm.scene.entities[0].route?.points).toEqual([[0, 0, 0]]);
+    const empty = normalizeSceneSpec({
+      schemaVersion: "0.1",
+      entities: [{ id: "a2", assetId: "humanoid:male_std:none", route: { points: ["bad"] } }],
+    });
+    expect(empty.warnings.some((w) => w.code === "EMPTY_ROUTE")).toBe(true);
+    expect(empty.scene.entities[0].route).toBeUndefined();
+    const tooMany = normalizeSceneSpec({
+      schemaVersion: "0.1",
+      entities: [{ id: "a3", assetId: "humanoid:male_std:none", route: { points: Array.from({ length: 70 }, (_, i) => [i, 0, 0]) } }],
+    });
+    expect(tooMany.warnings.some((w) => w.code === "ROUTE_TOO_MANY_POINTS")).toBe(true);
+    expect(tooMany.scene.entities[0].route?.points).toHaveLength(SCENE_LIMITS.maxRoutePoints);
+  });
+
+  it("envEquirect 只接受 data:image 光栅 / blob: / /assets/；远程与越权路径拒绝", () => {
+    const covered = (value: string) => normalizeSceneSpec({
+      schemaVersion: "0.1",
+      entities: [],
+      stage: { fov: 45, aspect: "16:9", activeCameraId: null, envEquirect: value },
+    });
+    expect(covered("data:image/jpeg;base64,AAAA").scene.stage.envEquirect).toBe("data:image/jpeg;base64,AAAA");
+    expect(covered("blob:http://127.0.0.1/abc").scene.stage.envEquirect).toBe("blob:http://127.0.0.1/abc");
+    expect(covered("/assets/env/studio.jpg").scene.stage.envEquirect).toBe("/assets/env/studio.jpg");
+    for (const bad of ["https://evil.example/x.jpg", "data:text/html;base64,AAAA", "/assets/../secret.jpg", "javascript:alert(1)"]) {
+      const norm = covered(bad);
+      expect(norm.scene.stage.envEquirect).toBeUndefined();
+      expect(norm.warnings.some((w) => w.code === "ENV_EQUIRECT_REJECTED")).toBe(true);
+    }
+  });
+});
+
+describe("SceneSpec v0.1 · merge 应用模式", () => {
+  function baseScene(): SceneSpec {
+    return stageStateToSceneSpec(sampleState(), { revision: 3, source: "test" });
+  }
+
+  it("同 id 浅合并、新 id 追加、base 独有实体保留（只加不删）", () => {
+    const base = baseScene();
+    const beforeIds = base.entities.map((e) => e.id);
+    const merged = mergeSceneSpec(base, {
+      schemaVersion: "0.1",
+      entities: [
+        { id: "m_wall", position: [1, 0, -2] },
+        { id: "m_new", assetId: "model:tree", position: [4, 0, 0] },
+      ],
+      stage: { aspect: "16:9" },
+    });
+    expect(merged.errors).toEqual([]);
+    expect(merged.scene.entities.map((e) => e.id)).toEqual([...beforeIds, "m_new"]);
+    const wall = merged.scene.entities.find((e) => e.id === "m_wall")!;
+    expect(wall.position).toEqual([1, 0, -2]);
+    expect(wall.assetId).toBe("model:wall");
+    expect(wall.rotationYDeg).toBe(0);
+    expect(wall.scale).toBe(1);
+    expect(merged.scene.entities.some((e) => e.id === "m_box")).toBe(true);
+    expect(merged.scene.stage.aspect).toBe("16:9");
+    expect(merged.scene.stage.fov).toBe(base.stage.fov);
+    expect(merged.scene.stage.activeCameraId).toBe(base.stage.activeCameraId);
+    expect(merged.scene.meta.revision).toBe(3);
+    // 不修改入参
+    expect(base.entities.map((e) => e.id)).toEqual(beforeIds);
+    expect(base.entities.find((e) => e.id === "m_wall")!.position).toEqual([0, 0, -2]);
+  });
+
+  it("机位按 id 合并、新机位追加，未给字段保留", () => {
+    const base = baseScene();
+    const merged = mergeSceneSpec(base, {
+      schemaVersion: "0.1",
+      cameras: [
+        { id: "cam_1", fov: 60 },
+        { id: "cam_2", position: [2, 1.6, 3], lookAt: [0, 1, 0], fov: 50 },
+      ],
+    });
+    expect(merged.errors).toEqual([]);
+    expect(merged.scene.cameras.map((c) => c.id)).toEqual(["cam_1", "cam_2"]);
+    expect(merged.scene.cameras[0].fov).toBe(60);
+    expect(merged.scene.cameras[0].position).toEqual([0, 1.6, 4.5]);
+    expect(merged.scene.cameras[0].pathDuration).toBe(3000);
+  });
+
+  it("incoming 重复 id / 未知资产整包拒绝，base 不变", () => {
+    const base = baseScene();
+    const dup = mergeSceneSpec(base, {
+      schemaVersion: "0.1",
+      entities: [
+        { id: "m_wall", position: [1, 0, -2] },
+        { id: "m_wall", position: [2, 0, -2] },
+      ],
+    });
+    expect(dup.errors.some((e) => e.code === "DUPLICATE_ID")).toBe(true);
+    expect(dup.scene).toEqual(base);
+    const bad = mergeSceneSpec(base, {
+      schemaVersion: "0.1",
+      entities: [{ id: "m_new", assetId: "model:nope" }],
+    });
+    expect(bad.errors.some((e) => e.code === "UNKNOWN_ASSET")).toBe(true);
+    expect(bad.scene).toEqual(base);
+  });
+
+  it("不支持的 schemaVersion / 非对象场景拒绝", () => {
+    const base = baseScene();
+    expect(mergeSceneSpec(base, { schemaVersion: "9.9", entities: [] }).errors.some((e) => e.code === "UNSUPPORTED_SCHEMA_VERSION")).toBe(true);
+    expect(mergeSceneSpec(base, "not a scene").errors.some((e) => e.code === "INVALID_SCENE")).toBe(true);
+  });
+
+  it("严格模式只拦截本次传入的 character；base 已有角色不连带拒绝", () => {
+    const state = sampleState();
+    (state.actors[0] as StageActor).assetId = "character:hero";
+    const base = stageStateToSceneSpec(state, { revision: 1, source: "test" });
+    const addModel = { schemaVersion: "0.1", entities: [{ id: "m_new", assetId: "model:cube", position: [4, 0, 0] }] };
+    const ok = mergeSceneSpec(base, addModel, { knownCharacterIds: new Set(), requireKnownCharacters: true });
+    expect(ok.errors).toEqual([]);
+    expect(ok.warnings.some((w) => w.code === "CHARACTER_LIBRARY_EMPTY")).toBe(true);
+    expect(ok.scene.entities.some((e) => e.id === "m_new")).toBe(true);
+    const addCharacter = { schemaVersion: "0.1", entities: [{ id: "a_new", assetId: "character:ghost" }] };
+    const strict = mergeSceneSpec(base, addCharacter, { knownCharacterIds: new Set(), requireKnownCharacters: true });
+    expect(strict.errors.some((e) => e.code === "CHARACTER_LIBRARY_EMPTY")).toBe(true);
+    const lenient = mergeSceneSpec(base, addCharacter, { knownCharacterIds: new Set() });
+    expect(lenient.errors).toEqual([]);
+    expect(lenient.warnings.some((w) => w.code === "CHARACTER_LIBRARY_EMPTY")).toBe(true);
+  });
+});
+
+describe("SceneSpec v0.1 · 角色库为空的诚实校验", () => {
+  const withCharacter = {
+    schemaVersion: "0.1",
+    entities: [{ id: "a", assetId: "character:hero", position: [0, 0, 0] }],
+  };
+
+  it("空集合 + character 资产 → warning，不阻断离线编辑", () => {
+    const r = normalizeSceneSpec(withCharacter, { knownCharacterIds: new Set() });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings.some((w) => w.code === "CHARACTER_LIBRARY_EMPTY")).toBe(true);
+  });
+
+  it("严格模式 + 空集合 + character 资产 → error，不假装校验过", () => {
+    const r = normalizeSceneSpec(withCharacter, { knownCharacterIds: new Set(), requireKnownCharacters: true });
+    expect(r.errors.some((e) => e.code === "CHARACTER_LIBRARY_EMPTY")).toBe(true);
+  });
+
+  it("空集合但没有 character 资产 → 不产生噪音 warning", () => {
+    const r = normalizeSceneSpec(
+      { schemaVersion: "0.1", entities: [{ id: "w", assetId: "model:wall" }] },
+      { knownCharacterIds: new Set() },
+    );
+    expect(r.errors).toEqual([]);
+    expect(r.warnings.some((w) => w.code === "CHARACTER_LIBRARY_EMPTY")).toBe(false);
+  });
+
+  it("非空集合 + 未知角色 → UNKNOWN_CHARACTER（保持原语义）", () => {
+    const r = normalizeSceneSpec(withCharacter, { knownCharacterIds: new Set(["someone_else"]) });
+    expect(r.errors.some((e) => e.code === "UNKNOWN_CHARACTER")).toBe(true);
   });
 });

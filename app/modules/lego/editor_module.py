@@ -140,6 +140,9 @@ from .editor_ui_builder_mixin import EditorUiBuilderMixin
 from .editor_ai_process_mixin import EditorAiProcessMixin
 from .editor_ai_tools_mixin import EditorAiToolsMixin
 from .editor_agent_runtime_mixin import EditorAgentRuntimeMixin
+from .editor_import_mixin import EditorImportMixin
+from .editor_preview_axis_mixin import EditorPreviewAxisMixin
+from app.core.timeline_tx import TimelineReplaceMixin
 from .editor_compositing import (  # 拆分刀1（2026-10-11）：合成像素纯函数（非冻结符号，抽出后哈希不变）
     apply_clip_crop_bgr,
     composite_overlay_bgr_blend,
@@ -288,7 +291,7 @@ BLEND_MODE_NAME_TO_KEY = {
 }
 
 
-class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, EditorAgentPanelMixin, EditorAgentDockMixin, EditorEffectsMixin, EditorUiBuilderMixin, EditorAiProcessMixin, EditorAiToolsMixin, EditorAgentRuntimeMixin):
+class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, EditorAgentPanelMixin, EditorAgentDockMixin, EditorEffectsMixin, EditorUiBuilderMixin, EditorAiProcessMixin, EditorAiToolsMixin, EditorAgentRuntimeMixin, TimelineReplaceMixin, EditorImportMixin, EditorPreviewAxisMixin):
     """
     视频剪辑模块
     - 轨道,预览,波形,切割,滤镜,转场,字幕
@@ -486,7 +489,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         self._scrub_idle_timer.timeout.connect(self._end_preview_scrub)
         self._scrub_preview_timer = QTimer(self)
         self._scrub_preview_timer.setSingleShot(True)
-        self._scrub_preview_timer.setInterval(80)  # M2：长对白略加大合并窗，降低同步 seek 密度
+        self._scrub_preview_timer.setInterval(40)  # 限频，连续输入不重置计时
         self._scrub_preview_timer.timeout.connect(self._flush_scrub_preview)
         self._scrub_preview_pending = None
         self._scrub_preview_coalesce = 0
@@ -495,6 +498,17 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         self._preview_scrubbing = False
         self._preview_quality_before_scrub = None
         self._preview_gl_cache_key = None  # (src, ms) 同帧只改 GPU uniform
+        # 预览轴：鼠标悬停只临时渲染，不改正式播放头；与 scrub 分开节流，
+        # 避免悬停请求污染播放头状态/音频绑定。
+        self._preview_hover_timer = QTimer(self)
+        self._preview_hover_timer.setSingleShot(True)
+        self._preview_hover_timer.setInterval(45)
+        self._preview_hover_timer.timeout.connect(self._flush_hover_preview)
+        self._preview_hover_pending = None
+        self._preview_hover_busy = False
+        self._preview_hover_active = False
+        self._preview_hovering = False
+        self._preview_hover_quality_before = None
         # P0 体验：用户预览档位 + 代理预览（导出仍用原片 path）
         try:
             from app.modules.lego.editor_preview_ux import DEFAULT_USER_PREVIEW_QUALITY
@@ -731,6 +745,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         self._preview_manager = PreviewManager()
         self._preview_manager.frame_ready.connect(self._on_preview_frame)
         self._preview_manager.timecode_updated.connect(self._on_timecode_updated)
+        if hasattr(self._preview_manager, "close_aux_sources"):
+            self.destroyed.connect(self._preview_manager.close_aux_sources)
         # 应用用户预览档位（默认 1/2）
         try:
             q = getattr(self, "_user_preview_quality", "medium")
@@ -1171,31 +1187,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             "视频文件 (*.mp4 *.avi *.mov *.mkv *.webm)"
         )
         if file_path:
-            try:
-                # ── 更新导入预览 ──
-                self._update_import_preview(file_path)
-                
-                from app.core.local_asset_manager import local_asset_manager as _lam
-                _asset = _lam.import_asset(file_path, category="videos")
-                if _asset is None:
-                    raise RuntimeError("素材导入失败")
-                asset_info = _asset.to_dict()
-                logger.info(f"导入素材成功: {asset_info['name']}")
-                # _load_video → 加片 → 已 open + 刷首帧；勿再 force/open（会清空缓存+帧数探针）
-                self._load_video(asset_info["path"])
-                self._video_source = asset_info["path"]
-                self._playhead_position = 0.0
-                # 后台静默生成代理（预览用；导出仍用原片）
-                try:
-                    w = int(asset_info.get("width") or 0)
-                    h = int(asset_info.get("height") or 0)
-                    self._kick_proxy_for_path(asset_info["path"], width=w, height=h)
-                except Exception as e:
-                    logger.debug("导入后启动代理失败: %s", e)
-                self._event_bus.emit(EventType.VIDEO_LOADED, {"path": asset_info["path"], "asset_id": asset_info["id"]})
-            except Exception as e:
-                QMessageBox.warning(self, "导入失败", f"导入视频失败: {str(e)}")
-                logger.error(f'导入视频失败: {e}')
+            return self._import_video_file(file_path)
+        return False
 
     def _update_import_preview(self, file_path):
         """更新导入栏素材预览（优先复用 PreviewManager 首帧，避免再起 ffmpeg 抢盘）。"""
@@ -1270,7 +1263,9 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             return
 
         # GL 可用：滤镜在 shader；字幕/贴纸在 _show_frame_gl 内叠加
-        if self._gl_preview_ready():
+        already_seq = getattr(self, "_preview_frame_preletterboxed", False)
+        self._preview_frame_preletterboxed = False
+        if not already_seq and self._gl_preview_ready():
             effects = {}
             try:
                 clip = getattr(self, "_current_clip", None)
@@ -1284,19 +1279,15 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         # CPU：先落到工程画幅，再叠字幕/手柄
         # 播放中帧已由 _render_timeline_frame 落到 sequence 画幅 → 跳过二次 fit，减轻卡顿
         try:
-            already_seq = bool(getattr(self, "_preview_frame_preletterboxed", False))
-            self._preview_frame_preletterboxed = False
-            if not (
-                (getattr(self, "_timeline_playing", False) or getattr(self, "_preview_scrubbing", False))
-                and already_seq
-            ):
+            if not already_seq:
                 qimage = self._fit_qimage_to_sequence(qimage)
-            # scrub 跳过字幕/贴纸/手柄叠层（降载；松手高质量再刷）
-            if not getattr(self, "_preview_scrubbing", False):
+            # scrub/悬停预览跳过字幕/贴纸/手柄叠层（降载；松手高质量再刷）
+            hovering = bool(getattr(self, "_preview_hovering", False))
+            if not getattr(self, "_preview_scrubbing", False) and not hovering:
                 qimage = self._overlay_subtitles_on_qimage(qimage)
             if not getattr(self, "_timeline_playing", False) and not getattr(
                 self, "_preview_scrubbing", False
-            ):
+            ) and not hovering:
                 qimage = self._overlay_stickers_on_qimage(qimage)
                 qimage = self._overlay_transform_handles_on_qimage(qimage)
         except Exception as e:
@@ -1626,7 +1617,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             self._playhead_position = t
             self._current_time = t
             if hasattr(self, '_timeline_widget') and self._timeline_widget:
-                self._timeline_widget.set_playhead_position(t)
+                self._timeline_widget.set_playhead_position(t, emit_moved=False)
             self._update_time_display()
 
 
@@ -1782,6 +1773,9 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         cw = max(2, int(sf.width))
         ch = max(2, int(sf.height))
         if canvas is None:
+            if getattr(self, "_timeline_playing", False) or self._preview_scrubbing:
+                ratio = min(1.0, 960 / max(cw, ch))
+                cw, ch = max(2, round(cw * ratio)), max(2, round(ch * ratio))
             canvas = np.zeros((ch, cw, 3), dtype=np.float32)
         else:
             canvas = canvas.astype(np.float32, copy=False)
@@ -2377,6 +2371,10 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         self._sync_volume_slider_from_clip(clip_data)
         self._sync_pro_sliders_from_clip(clip_data)
         self._refresh_export_project_info()
+        tw = getattr(self, "_timeline_widget", None)
+        if tw is not None and getattr(tw, "_preview_click_pending_global", None) is not None:
+            # 单击片段将在 release 时定位到点击帧；此处勿先闪到片头/旧播放头
+            return
         # 点选只刷预览，不拽播放头到片头
         self._refresh_preview_to_current_clip(jump_playhead=False)
 
@@ -2412,9 +2410,9 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                     break
         if not clip:
             return
-        clip_vol = float(clip.get("volume", 1.0) or 1.0)
-        master = float(getattr(self, "_master_volume", 1.0) or 1.0)
-        out = max(0.0, min(1.0, clip_vol * master * float(volume)))
+        clip_vol = float(1.0 if clip.get("volume") is None else clip["volume"])
+        master = self._master_volume
+        out = max(0.0, min(1.0, clip_vol * master * self._track_volume_for_clip(clip)))
         try:
             if getattr(self, "_audio_output", None):
                 self._audio_output.setVolume(out)
@@ -2436,7 +2434,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             # 刀4：真相源字段写走 store API
             self._timeline_store.set_fields(cid, volume=vol)
         clip = targets[0]
-        master = float(getattr(self, "_master_volume", 1.0) or 1.0)
+        master = self._master_volume
         track_vol = self._track_volume_for_clip(clip)
         out = max(0.0, min(1.0, vol * master * track_vol))
         try:
@@ -2496,17 +2494,13 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         return path.endswith((".mp3", ".wav", ".aac", ".m4a", ".flac", ".ogg"))
 
     def _track_volume_for_clip(self, clip) -> float:
-        """读取时间线轨道音量（默认 1.0）。"""
+        """轨道有效音量：静音/独奏命中返回 0.0，否则为轨道音量。"""
         if not clip:
             return 1.0
         tw = getattr(self, "_timeline_widget", None)
-        if tw is None:
-            return 1.0
-        ti = int(clip.get("track", 0) or 0)
         tracks = getattr(tw, "_tracks", None) or []
-        if 0 <= ti < len(tracks):
-            return float(tracks[ti].get("volume", 1.0) or 1.0)
-        return 1.0
+        from .timeline_track_state import effective_track_volume
+        return effective_track_volume(tracks, clip)
     
     def _on_media_status_changed(self, status):
         """QMediaPlayer媒体状态变化回调"""
@@ -3837,7 +3831,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             self._scrub_preview_pending = float(getattr(self, "_playhead_position", 0) or 0)
             st = getattr(self, "_scrub_preview_timer", None)
             if st is not None:
-                st.start()
+                if not st.isActive():
+                    st.start()
                 return
         t = getattr(self, "_preview_debounce", None)
         if t is None:
@@ -3858,10 +3853,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         """拖播放头时降预览分辨率，松手后恢复用户档。"""
         if getattr(self, "_timeline_playing", False):
             return
-        pm = getattr(self, "_preview_manager", None)
-        if pm is None:
-            return
         if not getattr(self, "_preview_scrubbing", False):
+            pm = self._ensure_preview_manager()
             self._preview_scrubbing = True
             # 恢复目标固定为用户档，避免连环 scrub 把 low 存成「原质量」
             self._preview_quality_before_scrub = getattr(
@@ -3879,7 +3872,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         if not getattr(self, "_preview_scrubbing", False):
             return
         self._preview_scrubbing = False
-        pending = getattr(self, "_scrub_preview_pending", None)
+        pending, self._scrub_preview_pending = self._scrub_preview_pending, None
         coalesce = int(getattr(self, "_scrub_preview_coalesce", 0) or 0)
         drops = int(getattr(self, "_scrub_busy_drops", 0) or 0)
         if coalesce > 0 or drops > 0:
@@ -3903,12 +3896,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             except Exception as e:
                 logger.debug("恢复预览画质失败: %s", e)
         self._preview_quality_before_scrub = None
-        # 松手后高质量再刷一帧 + 一次性音频 seek（含字幕叠层）
-        if pending is not None:
-            self._render_scrub_preview_at(float(pending), sync_audio=True)
-        else:
-            self._refresh_preview_with_effects()
-            self._sync_scrub_audio_position()
+        if not getattr(self, "_timeline_playing", False):
+            self._render_scrub_preview_at(float(self._playhead_position if pending is None else pending), sync_audio=True)
 
     def _sync_scrub_audio_position(self):
         """scrub 结束后一次性对齐 QMediaPlayer，避免拖动中每 tick seek。"""
@@ -3968,8 +3957,6 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         拖动中 stub 掉主音/BGM 同步（不改冻结符号体），避免每 tick play/seek。
         松手 sync_audio=True 时再一次性对齐音位置。
         """
-        position = float(position)
-        self._preview_scrubbing = True
         # 实例级 stub：冻结区 main-audio 仍会调用，但不真正出声/seek
         real_arm = self._arm_media_audio
         real_bgm = self._sync_bgm_audio
@@ -4510,6 +4497,12 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
 
     def _on_files_dropped(self, file_paths):
         """处理时间线拖放导入的文件列表"""
+        valid_paths = [p for p in (file_paths or []) if p and os.path.exists(p)]
+        if valid_paths:
+            try:
+                self._adapt_sequence_format_to_video(valid_paths[0], force=True)
+            except Exception as e:
+                logger.debug("拖放导入时自动匹配工程画幅失败: %s", e)
         for file_path in file_paths:
             if os.path.exists(file_path):
                 self._add_clip_to_timeline(file_path)
@@ -4651,7 +4644,7 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             "subtitles": subs,
             "subtitle_styles": styles,
             "stickers": list(getattr(self, "_active_stickers", None) or []),
-            "master_volume": float(getattr(self, "_master_volume", 1.0) or 1.0),
+            "master_volume": float(self._master_volume),
             # 轨道状态（锁定/隐藏/静音/独奏/音量/名称）：此前纯内存，重开全丢（2026-12-13）
             "tracks": self._serialize_track_states(),
             "sequence": seq.to_dict(),
@@ -4879,8 +4872,11 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                 return
         else:
             clips = project_data.get("clips", [])
+        pm = getattr(self, "_preview_manager", None)
+        if pm is not None and hasattr(pm, "close_aux_sources"):
+            pm.close_aux_sources()
         self._timeline_zoom = project_data.get("timeline_zoom", 100)
-        self._master_volume = float(project_data.get("master_volume", 1.0) or 1.0)
+        self._master_volume = float(1.0 if project_data.get("master_volume") is None else project_data["master_volume"])
         self._restore_track_states(project_data.get("tracks"))
         # 工程画幅 SSOT（缺省仍漫剧竖屏；无任何线索时等 clips 加载后推断）
         _sequence_needs_infer = False
@@ -6265,10 +6261,11 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             opacity = min(opacity, max(0.0, (dur - local) / fade_out))
         return opacity
 
-    def _render_timeline_frame(self, timeline_t: float):
+    def _render_timeline_frame(self, timeline_t: float, *, preview_only: bool = False):
         """按时间线时间渲染一帧（多轨叠层 + 特效 + 转场近似 + 音频/BGM）"""
-        self._playhead_position = float(timeline_t)
-        self._current_time = float(timeline_t)
+        if not preview_only:
+            self._playhead_position = float(timeline_t)
+            self._current_time = float(timeline_t)
         # 播放中节流时间线 UI，避免每帧重绘轨道
         now_ms = 0
         try:
@@ -6276,13 +6273,13 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             now_ms = int(QDateTime.currentMSecsSinceEpoch())
         except Exception:
             now_ms = int(time.time() * 1000)
-        if (not getattr(self, "_timeline_playing", False)) or (
+        if (not preview_only) and ((not getattr(self, "_timeline_playing", False)) or (
             now_ms - int(getattr(self, "_ui_playhead_last_ms", 0) or 0) >= 100
-        ):
+        )):
             self._ui_playhead_last_ms = now_ms
             self._update_time_display()
             if hasattr(self, "_timeline_widget") and self._timeline_widget:
-                self._timeline_widget.set_playhead_position(timeline_t)
+                self._timeline_widget.set_playhead_position(timeline_t, emit_moved=False)
 
         hits = self._clips_at_playhead(timeline_t)
         video_hits = []
@@ -6379,18 +6376,33 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                     # 播放或 scrub：轻量 open，跳过帧数探针/预读线程
                     playing = bool(getattr(self, "_timeline_playing", False))
                     scrubbing = bool(getattr(self, "_preview_scrubbing", False))
-                    self._ensure_preview_source_open(
-                        pm, src, for_scrub=(playing or scrubbing), preload=False
-                    )
-                    if use_gl_single:
-                        _raw = pm.get_frame_at(source_t, effects={}) if hasattr(pm, "get_frame_at") else None
-                        if _raw is not None:
-                            self._show_frame_gl(_raw, effects)
-                            self._video_source = top_clip.get("path")
-                            gl_shown = True
-                        break
-                    frame = pm.get_frame_at(source_t, effects=effects) if hasattr(pm, "get_frame_at") else None
+                    hovering = bool(getattr(self, "_preview_hovering", False))
+                    multi_track = len(video_hits) > 1
+                    if multi_track:
+                        # 底轨仍走主源；上层源走辅助解码池，避免每层切换主 capture。
+                        if clip_i == 0:
+                            self._ensure_preview_source_open(
+                                pm, src, for_scrub=(playing or scrubbing or hovering), preload=False
+                            )
+                        getter = getattr(pm, "get_frame_from_source", None)
+                        frame = getter(
+                            self._maybe_proxy_preview_path(src), source_t, effects=effects
+                        ) if getter is not None else None
+                    else:
+                        self._ensure_preview_source_open(
+                            pm, src, for_scrub=(playing or scrubbing or hovering), preload=False
+                        )
+                        if use_gl_single:
+                            _raw = pm.get_frame_at(source_t, effects={}) if hasattr(pm, "get_frame_at") else None
+                            if _raw is not None:
+                                self._show_frame_gl(_raw, effects)
+                                self._video_source = top_clip.get("path")
+                                gl_shown = True
+                            break
+                        frame = pm.get_frame_at(source_t, effects=effects) if hasattr(pm, "get_frame_at") else None
                     if frame is None:
+                        if multi_track and clip_i > 0:
+                            continue
                         pm.set_active_effects(effects)
                         pm.update_preview(source_t, effects=effects)
                         # 播放中丢帧时保留上一帧，避免灰屏/黑场闪一下
@@ -6467,14 +6479,18 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
                     effects["opacity"] = self._edge_fade_opacity(clip, timeline_t)
                     playing = bool(getattr(self, "_timeline_playing", False))
                     scrubbing = bool(getattr(self, "_preview_scrubbing", False))
+                    hovering = bool(getattr(self, "_preview_hovering", False))
                     self._ensure_preview_source_open(
-                        pm, src, for_scrub=(playing or scrubbing), preload=False
+                        pm, src, for_scrub=(playing or scrubbing or hovering), preload=False
                     )
                     pm.set_active_effects(effects)
                     pm.update_preview(source_t, effects=effects)
                     self._video_source = src
         except Exception as e:
             logger.error(f'时间线帧渲染失败: {e}')
+
+        if preview_only:
+            return  # 悬停预览只出画面，不改音频绑定/播放状态
 
         # >>> FROZEN:playback-av:main-audio BEGIN
         # 主视频内嵌音：墙钟为画面主时钟；QMediaPlayer 只出声（勿再挂 VideoOutput）
@@ -6652,10 +6668,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
             if isinstance(frame, QImage):
                 img = frame.convertToFormat(QImage.Format.Format_RGB888)
                 w, h = img.width(), img.height()
-                ptr = img.bits()
-                ptr.setsize(h * w * 3)
-                arr = np.frombuffer(ptr, np.uint8).reshape((h, w, 3)).copy()
-                return arr[:, :, ::-1]  # RGB->BGR
+                rows = np.frombuffer(img.constBits(), np.uint8).reshape(h, img.bytesPerLine())
+                return rows[:, :w * 3].reshape(h, w, 3)[:, :, ::-1].copy()
             if hasattr(frame, "shape"):
                 return frame
         except Exception:
@@ -7058,7 +7072,8 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         self._scrub_preview_coalesce = int(getattr(self, "_scrub_preview_coalesce", 0) or 0) + 1
         st = getattr(self, "_scrub_preview_timer", None)
         if st is not None:
-            st.start()
+            if not st.isActive():
+                st.start()
         else:
             self._flush_scrub_preview()
 
@@ -8038,84 +8053,6 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         except Exception as e:
             logger.warning(f"[Agent] agent_get_timeline_context 失败: {e}")
             return {"error": str(e), "clip_count": 0, "clips": []}
-
-    def agent_replace_timeline_clips(self, clips: List[Dict[str, Any]], *,
-                                     base_revision: Optional[int] = None,
-                                     enforce_gate: bool = True) -> Dict[str, Any]:
-        """Agent 公开接口：整条替换时间线片段（工程级快照直导/回滚的落点）。
-
-        复用 ``import_project`` 的重建序列（清空 _clips → 逐个 add_clip → 同步内核 →
-        重排 → 刷首帧），但不弹文件框、不碰字幕/贴纸（那些属于独立工程资产）。
-        返回诚实结果：失败时 ``ok:False`` + 可执行中文指引，绝不假成功。
-        ``base_revision``（刀1）陈旧 ⇒ ``conflict``；``enforce_gate``（刀3）block ⇒
-        ``gate_blocked`` 整段不写；无分数素材不判定（语境区分见 ``ingest_gate``）。
-        """
-        try:
-            if not isinstance(clips, list):
-                return {"ok": False, "message": "clips 必须是数组"}
-            lock = getattr(self, "_clips_lock", None) or threading.RLock()
-            self._clips_lock = lock
-            with lock:
-                busy = self._timeline_store.stale_or_none(base_revision)  # 闸在所有写入之前
-                if busy is not None:
-                    return busy
-                refused = self._gate_before_ingest(clips, enforce=enforce_gate)
-                if refused is not None:
-                    return refused
-                self._timeline_store.clear()
-                self._clip_widgets = []
-                self._clip_id_to_widget = {}
-                self._current_clip = None
-
-                # 清空现有轨道片段控件
-                if hasattr(self, "_timeline_widget") and self._timeline_widget:
-                    if hasattr(self._timeline_widget, "all_clip_widgets"):
-                        for w in list(self._timeline_widget.all_clip_widgets()):
-                            cid = w.clip_data.get("id")
-                            self._timeline_widget.remove_clip_widget_by_id(cid)
-                    else:
-                        for track in getattr(self._timeline_widget, "_tracks", []):
-                            layout = track.get("content_layout")
-                            if not layout:
-                                continue
-                            for i in reversed(range(layout.count())):
-                                w = layout.itemAt(i).widget()
-                                if w is not None and hasattr(w, "clip_data"):
-                                    layout.removeWidget(w)
-                                    w.deleteLater()
-                    self._timeline_widget.reset_clips_projection()
-
-                for clip in clips:
-                    if not isinstance(clip, dict):
-                        continue
-                    self._timeline_store.add(clip)
-                    if hasattr(self, "_timeline_widget") and self._timeline_widget:
-                        widget = self._timeline_widget.add_clip(clip, int(clip.get("track", 0)))
-                        if widget is not None:
-                            self._clip_widgets.append(widget)
-                            if clip.get("id"):
-                                self._clip_id_to_widget[clip["id"]] = widget
-                    if not self._current_clip:
-                        self._current_clip = clip
-
-                self._ensure_linked_audio_clips()
-                try:
-                    self._heal_linked_av_duration_mismatch()
-                except Exception as e:
-                    logger.error(f"联动音画时长修复失败: {e}")
-                for c in self._clips:  # 主选优先视频片
-                    if str(c.get("type", "")).lower() != "audio" and c.get("path"):
-                        self._current_clip = c
-                        break
-            self._sync_kernel_timeline()
-            if hasattr(self, "_timeline_widget") and hasattr(self._timeline_widget, "relayout_clips"):
-                self._timeline_widget.relayout_clips()
-            self._force_show_first_video_frame()
-            self._notify_edit(f"已导入 {len(self._clips)} 个片段（工程快照）")
-            return {"ok": True, "message": f"已替换时间线：{len(self._clips)} 个片段"}
-        except Exception as e:
-            logger.exception(f"[Agent] agent_replace_timeline_clips 失败: {e}")
-            return {"ok": False, "message": f"替换时间线失败（非假成功）: {e}"}
 
     def agent_apply_storyboard_durations(
         self, durations: List[Dict[str, Any]]
@@ -9140,6 +9077,10 @@ class EditorModule(BaseModule, AiAgentPanelMixin, EditorExportPanelMixin, Editor
         if not file_path or not _os.path.exists(file_path):
             QMessageBox.warning(self, "添加失败", "视频文件不存在")
             return
+        try:
+            self._adapt_sequence_format_to_video(file_path)
+        except Exception as e:
+            logger.debug("自动匹配工程画幅失败: %s", e)
         try:
             try:
                 from app.core.timeline_manager import timeline_manager as real_timeline_manager

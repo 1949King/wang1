@@ -25,6 +25,25 @@ class SequenceFormat:
     def default(cls) -> "SequenceFormat":
         return cls()
 
+    @classmethod
+    def from_video_size(
+        cls, width: int, height: int, *, fit_mode: str = "contain"
+    ) -> "SequenceFormat":
+        """按视频真实显示宽高生成工程画幅（不吸附固定预设比例）。"""
+        try:
+            w, h = int(width or 0), int(height or 0)
+        except (TypeError, ValueError):
+            return cls.default()
+        if w <= 0 or h <= 0:
+            return cls.default()
+        # 编码器通常要求偶数边长；仅做最小偶化，不改变任意比例语义。
+        w = max(2, w - (w % 2))
+        h = max(2, h - (h % 2))
+        g = gcd(w, h)
+        aspect = f"{w // g}:{h // g}"
+        fit = "cover" if str(fit_mode or "").strip().lower() == "cover" else "contain"
+        return cls(aspect=aspect, width=w, height=h, fit_mode=fit)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "aspect": str(self.aspect),

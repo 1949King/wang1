@@ -211,12 +211,22 @@ class _TeamHandler(BaseHTTPRequestHandler):
         """
         from html import escape as _esc
 
+        ip = str(self.client_address[0]) if self.client_address else ""
+        wait = _pair_wait_seconds(ip)
+        if wait > 0:
+            self._send_html(
+                429,
+                "<html><body><h1>请求过于频繁</h1><p>请 %d 秒后再试</p></body></html>" % int(wait),
+            )
+            return
         q = parse_qs(urlparse(self.path).query)
         code = str((q.get("code") or [""])[0]).strip()
         port = int(getattr(getattr(self, "server", None), "server_port", 0) or 0)
         ip = TeamServer.lan_ip()
         address = ("http://%s:%d" % (ip, port)) if (ip and port) else ""
         info = self.hub.pairing_info(code) if code else None
+        if code and info is None:
+            _pair_strike(ip)
         left = int((info or {}).get("remaining") or 0)
         total = int((info or {}).get("max_uses") or 0)
         if not code:
@@ -355,7 +365,12 @@ function copyCode(){
         self._send(status, {"ok": False, "code": code, "message": message or code, **extra})
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        logger.info("[team] " + fmt, *args)
+        try:
+            msg = fmt % args if args else fmt
+        except Exception:
+            msg = fmt
+        msg = re.sub(r"(?i)([?&]token=)[^&\s]+", r"\1***", str(msg))
+        logger.info("[team] " + msg)
 
     # ── 读取请求 ────────────────────────────────────────
     def _body(self) -> Dict[str, Any]:
@@ -637,9 +652,7 @@ function copyCode(){
             # 想要「能改」，必须拿主人发的配对码（`/team/pair`，码里带着 role）。
             # 这条不破坏原有路径：扫描局域网/手填地址照样能进，只是进来是只读的。
             data = self._body()
-            first = hub.member_count() == 0
-            role = OWNER_ROLE if first else VIEWER_ROLE
-            info = hub.register_member(str(data.get("name") or ""), role)
+            info = hub.register_member_with_first_owner(str(data.get("name") or ""))
             self._send(200, {"ok": True, **info})
             return
         if path == "/team/pairing":

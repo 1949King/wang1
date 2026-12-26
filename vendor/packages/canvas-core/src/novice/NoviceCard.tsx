@@ -29,6 +29,7 @@ import {
   noviceHint,
   textFieldFor,
 } from "./types";
+import { artifactLabel, type NoviceArtifact } from "./types";
 import "./novice-cards.css";
 
 type LooseData = Record<string, unknown> & {
@@ -270,6 +271,9 @@ function NoviceCardImpl({ id, data, selected }: NodeProps) {
     useCanvasStore.getState().requestProEdit();
   };
 
+  // 产物落盘状态：只显示文字，不参与磁吸与尺寸（冻结区不变量）
+  const artifactText = artifactLabel((d as { artifact?: NoviceArtifact | null }).artifact);
+
   return (
     <article
       className={`nv-card${selected ? " on" : ""}${bondedCls}`}
@@ -342,7 +346,7 @@ function NoviceCardImpl({ id, data, selected }: NodeProps) {
         ) : (
           summary ? <p className="nv-card-text">{summary}</p> : null
         )}
-        {meta || purposeMeta ? (
+        {meta || purposeMeta || artifactText ? (
           <p className="nv-card-meta">
             {purposeMeta && shotPurpose ? (
               <span
@@ -350,6 +354,11 @@ function NoviceCardImpl({ id, data, selected }: NodeProps) {
                 title={purposeMeta.hint}
               >
                 {purposeMeta.label}
+              </span>
+            ) : null}
+            {artifactText ? (
+              <span className="nv-card-artifact" title="生成产物落盘状态">
+                {artifactText}
               </span>
             ) : null}
             {meta}

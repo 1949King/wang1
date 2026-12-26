@@ -805,6 +805,25 @@ def _safe_filename(name: str) -> str:
     return keep or f"asset_{uuid.uuid4().hex[:8]}.bin"
 
 
+def _resolve_inbox_reference(value: str) -> str:
+    """把画布的 ``/inbox_file/<name>`` 引用（含本机 http URL）映射为 inbox 内真实路径。
+
+    其它值原样返回（保持本地绝对路径调用方零变化）。``_safe_filename`` 防目录穿越；
+    只有路径已被 URL 形式指定时才解析，普通本地路径不猜。
+    """
+    text = str(value or "")
+    if text.startswith("/inbox_file/"):
+        tail = text.split("/inbox_file/", 1)[1]
+    elif text.lower().startswith(("http://", "https://")) and "/inbox_file/" in text:
+        tail = text.split("/inbox_file/", 1)[1]
+    else:
+        return text
+    from urllib.parse import unquote
+
+    name = _safe_filename(unquote(tail.split("?", 1)[0].split("#", 1)[0]))
+    return os.path.join(canvas_inbox_dir(), name)
+
+
 def ingest_local_file(
     src_path: str,
     *,
@@ -818,12 +837,16 @@ def ingest_local_file(
     canvas_node_id: str = "",
     canvas_kind: str = "",
     generation: Optional[Dict[str, Any]] = None,
+    shot_number: Any = None,
 ) -> Dict[str, Any]:
     """复制本地文件到 inbox，可选入轨 / 挂角色资产。
 
     ``generation``：画布节点生成参数血缘块（可选，缺省零行为变化）；
     随 MATERIAL_TO_TIMELINE 载荷透传，由剪辑侧盖章进 clip["generation"]。
+    ``shot_number``：分镜镜号（可选，正整数），同样透传到剪辑侧身份线。
+    ``src_path`` 也接受画布的 ``/inbox_file/<name>`` 引用（本地快通道，不再复制）。
     """
+    src_path = _resolve_inbox_reference(src_path)
     inbox = os.path.abspath(canvas_inbox_dir())
     path = os.path.abspath(src_path)
     if not os.path.isfile(path):
@@ -846,7 +869,13 @@ def ingest_local_file(
         "path": dest,
         "title": title or os.path.basename(path),
         "ext": ext,
-        "kind": "video" if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v") else "image",
+        "kind": (
+            "video"
+            if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+            else "audio"
+            if ext in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus")
+            else "image"
+        ),
         "character_id": character_id or "",
         "character_name": character_name or "",
         "source": source,
@@ -884,6 +913,7 @@ def ingest_local_file(
             canvas_node_id=canvas_node_id,
             canvas_kind=canvas_kind or asset["kind"],
             generation=generation,
+            shot_number=shot_number,
         )
         result["editor"] = send_res
         if not send_res.get("success"):
@@ -978,11 +1008,13 @@ def emit_canvas_to_editor(
     canvas_node_id: str = "",
     canvas_kind: str = "",
     generation: Optional[Dict[str, Any]] = None,
+    shot_number: Any = None,
 ) -> Dict[str, Any]:
     """推送到剪辑模块。
 
     ``generation``：生成参数血缘块（可选，缺省零行为变化）；非空才进载荷，
     剪辑侧 ``extra_from_material_payload`` 白名单清洗后盖章进 clip。
+    ``shot_number``：分镜镜号（可选，正整数），供剪辑侧按镜对账。
     """
     path = os.path.abspath(file_path)
     if not os.path.isfile(path):
@@ -1041,6 +1073,13 @@ def emit_canvas_to_editor(
         payload["node_id"] = str(canvas_node_id)
     if canvas_kind:
         payload["canvas_kind"] = str(canvas_kind)
+    if shot_number is not None and shot_number != "":
+        try:
+            _shot = int(shot_number)
+        except (TypeError, ValueError):
+            _shot = 0
+        if _shot > 0:
+            payload["shot_number"] = _shot
     if generation:
         # 生成参数血缘块：非空才进载荷（缺省零行为变化），剪辑侧白名单清洗
         payload["generation"] = dict(generation)

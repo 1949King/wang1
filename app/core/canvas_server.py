@@ -629,6 +629,7 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
             duration_sec = 0.0
         node_id = (qs.get("node_id") or qs.get("canvas_node_id") or [""])[0]
         canvas_kind = (qs.get("kind") or qs.get("canvas_kind") or [""])[0]
+        shot_number = (qs.get("shot_number") or [""])[0]
         # 生成参数血缘块（可选）：前端 JSON 串经 query 透传，非法/缺省 ⇒ None（零行为变化）
         generation: Optional[Dict[str, Any]] = None
         gen_raw = (qs.get("generation_json") or [""])[0]
@@ -695,6 +696,7 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
                     canvas_node_id=node_id,
                     canvas_kind=canvas_kind,
                     generation=generation,
+                    shot_number=shot_number,
                 )
                 self._json(200 if res.get("success") else 400, res)
                 return
@@ -724,6 +726,7 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
             canvas_node_id=node_id,
             canvas_kind=canvas_kind,
             generation=generation,
+            shot_number=shot_number,
         )
         self._json(200 if res.get("success") else 400, res)
         return
@@ -1334,11 +1337,17 @@ class _BridgeHandler(CanvasGetRoutesMixin, CanvasPostRoutesMixin, CanvasDubRoute
             except Exception as exc:
                 _store.finish(_task_id, "failed", error=str(exc)[:300])
                 raise
-            if isinstance(res, dict) and res.get("ok"):
+            # 账本同样只认「真有产物」：模型 ok 但文件缺失/为空 ⇒ 记 failed
+            # （与任务表 done 口径一致，避免账本先记完成、任务表却失败）
+            _verdict = _gen_jobs.assess_artifact(res, kind=str(kind or ""))
+            _artifact_bad = bool(_verdict.get("enforced")) and _verdict.get("verified") is False
+            if isinstance(res, dict) and res.get("ok") and not _artifact_bad:
                 _store.finish(_task_id, "done",
-                              result_paths=_gen_task_reg.extract_result_paths(res))
+                              result_paths=_verdict.get("paths") or _gen_task_reg.extract_result_paths(res))
             else:
                 _msg = str((res or {}).get("message") if isinstance(res, dict) else res)[:300]
+                if _artifact_bad:
+                    _msg = str(_verdict.get("message") or _msg)[:300]
                 _store.finish(_task_id, "failed", error=_msg or "生成失败")
             return res
 
@@ -1928,6 +1937,9 @@ class CanvasBridgeServer:
                         "Agent 会话检查点已恢复：%d 个（%d 个暂停待续跑）",
                         _ckpt.get("restored"), _ckpt.get("paused"),
                     )
+                elif _ckpt.get("reason") == "corrupted":
+                    # 损坏不再静默：日志里留下原因与处理指引（无文件属首次使用，不告警）
+                    logger.warning("Agent 会话检查点损坏：%s", _ckpt.get("message"))
                 agent_sessions.mark_restart_paused()
             except Exception:
                 logger.debug("agent checkpoint / mark_restart_paused failed", exc_info=True)

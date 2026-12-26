@@ -36,6 +36,11 @@ from app.core.runtime_pack import ensure_runtime_path
 
 ensure_runtime_path()
 
+# 用户目录不可写时在导入业务模块前统一回退（冻结版同口径，须早于 Qt/配置导入）。
+from app.core.app_user_dirs import ensure_writable_user_dirs
+
+ensure_writable_user_dirs()
+
 # ② 原生库导入顺序（历史坑，别踩回去）
 #    PyQt6 时代实测（2026-11-05 本机，可复现）：
 #        import PyQt6.QtWidgets; import sentencepiece   → 原生访问违例，exit 139

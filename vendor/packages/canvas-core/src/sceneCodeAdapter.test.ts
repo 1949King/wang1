@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { extractJsonCandidates, looksLikeSceneSpec, parseSceneCodeInput, sceneSpecToCanonicalCode, summarizeSceneForHuman } from "./sceneCodeAdapter";
+import {
+  extractJsonCandidates,
+  looksLikeScenePatch,
+  looksLikeSceneSpec,
+  parseSceneCodeInput,
+  parseScenePatchInput,
+  sceneSpecToCanonicalCode,
+  summarizeSceneForHuman,
+} from "./sceneCodeAdapter";
 import { normalizeSceneSpec } from "./sceneSpec";
 import rawNode from "./codeVideoNode.tsx?raw";
 
@@ -75,12 +83,62 @@ describe("Scene code adapter · JSON-first", () => {
 
 describe("代码成片节点接入场景 JSON 模式", () => {
   it("节点包含 SceneSpec 解析/应用/读取入口，不调用 eval", () => {
-    expect(rawNode).toContain("parseSceneCodeInput(d.storyboardText");
+    expect(rawNode).toContain("parseSceneCodeInput(text");
     expect(rawNode).toContain("requestStage3dSceneApply({ scene: parsed.spec, source: \"code2video\" })");
     expect(rawNode).toContain("requestStage3dSceneExport()");
     expect(rawNode).toContain("应用到 3D 场景");
     expect(rawNode).toContain("读取 3D 场景");
     expect(rawNode).not.toContain("eval(");
     expect(rawNode).not.toContain("new Function");
+  });
+
+  it("节点包含增量 patch 导出/应用入口，不把 patch 当成空场景", () => {
+    expect(rawNode).toContain("requestStage3dScenePatch()");
+    expect(rawNode).toContain("requestStage3dSceneApply({ patch: parsed.patch, source: \"code2video\" })");
+    expect(rawNode).toContain("导出增量 patch");
+  });
+
+  it("D1：节点内有 3D 画面预览帧入口，只读不改场景", () => {
+    expect(rawNode).toContain("requestStage3dScenePreview(320)");
+    expect(rawNode).toContain("预览 3D 画面");
+    expect(rawNode).toContain("sg-cv-preview");
+  });
+});
+
+describe("Scene patch adapter · 增量通道", () => {
+  const PATCH = {
+    schemaVersion: "0.1",
+    baseRevision: 3,
+    ops: [{ op: "update_entity", id: "wall_1", changes: { position: [1, 0, -2] } }],
+  };
+
+  it("识别 patch；不会被 looksLikeSceneSpec 误判成场景", () => {
+    const reply = "只改了墙：\n```json\n" + JSON.stringify(PATCH, null, 2) + "\n```";
+    expect(looksLikeScenePatch(reply)).toBe(true);
+    expect(looksLikeSceneSpec(reply)).toBe(false);
+    const r = parseScenePatchInput(reply);
+    expect(r.ok).toBe(true);
+    expect(r.patch?.baseRevision).toBe(3);
+    expect(r.patch?.ops.length).toBe(1);
+  });
+
+  it("patch 走 scene 通道会被明确拒绝，避免整场替换为空", () => {
+    const r = parseSceneCodeInput(JSON.stringify(PATCH));
+    expect(r.ok).toBe(false);
+    expect(r.errors[0].code).toBe("PATCH_NOT_SCENE");
+    expect(r.spec).toBeUndefined();
+  });
+
+  it("缺 ops / 不支持版本 / 非法 JSON 拒绝", () => {
+    expect(parseScenePatchInput('{"schemaVersion":"0.1"}').errors[0].code).toBe("NOT_A_SCENE_PATCH");
+    expect(parseScenePatchInput('{"schemaVersion":"9.9","ops":[]}').errors[0].code).toBe("UNSUPPORTED_PATCH_VERSION");
+    expect(parseScenePatchInput("not json").errors[0].code).toBe("NO_JSON_FOUND");
+    expect(parseScenePatchInput("[1,2]").ok).toBe(false);
+  });
+
+  it("空 ops 是合法 patch（表示无变化），由 apply 侧决定是否落地", () => {
+    const r = parseScenePatchInput('{"schemaVersion":"0.1","baseRevision":0,"ops":[]}');
+    expect(r.ok).toBe(true);
+    expect(r.patch?.ops).toEqual([]);
   });
 });

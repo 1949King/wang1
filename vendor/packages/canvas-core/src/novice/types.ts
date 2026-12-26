@@ -280,6 +280,37 @@ export function lampOf(status?: string): NoviceLamp {
   }
 }
 
+/** 生成产物落盘状态（后端 gen job 的 artifact 字段透传，2026-12-13） */
+export type ArtifactKind = "local" | "inline" | "remote" | "none";
+
+export type NoviceArtifact = {
+  kind: ArtifactKind;
+  paths?: string[];
+  /** 后端校验：模型声称落盘的文件是否真的存在且非空；工作流类无产物时为 null */
+  verified?: boolean | null;
+  detail?: string;
+};
+
+/**
+ * 产物状态 → 卡片上的一句话。
+ * 「没落盘」必须明说：用户不能因为看到绿勾就以为东西已经存进硬盘。
+ */
+export function artifactLabel(artifact?: NoviceArtifact | null): string {
+  if (!artifact) return "";
+  switch (artifact.kind) {
+    case "local":
+      return artifact.verified === false ? "产物未校验" : "已保存到本地";
+    case "inline":
+      return "仅内联显示（未落盘）";
+    case "remote":
+      return "仅为远程链接（未落盘）";
+    case "none":
+      return "无落盘产物";
+    default:
+      return "";
+  }
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 //  小白模式意图入口（P0，2026-10-11 用户拍板「按这个方案进行」）
 // ══════════════════════════════════════════════════════════════════════════

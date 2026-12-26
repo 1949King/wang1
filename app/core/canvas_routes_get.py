@@ -243,8 +243,11 @@ class CanvasGetRoutesMixin:
         if not cs._check_host_token(self):
             self._json(401, {"ok": False, "message": "unauthorized"})
             return
+        # E3a：HTTP 边界脱敏。内部消费（生图/生视频/Kling）仍用带 Key 的原 patch。
+        from app.core.canvas_aigc import redact_ai_config_patch
+
         patch = cs.build_host_ai_config_patch()
-        self._json(200, {"ok": True, **patch})
+        self._json(200, {"ok": True, **redact_ai_config_patch(patch)})
         return
 
     @_route_get("/host/comfyui/status")

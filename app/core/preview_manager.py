@@ -9,6 +9,7 @@ import threading
 import time
 import gc
 import queue
+import os
 
 import numpy as np
 try:
@@ -532,6 +533,9 @@ class PreviewManager(QObject):
         #   接口兼容（含 `popitem(last=False)`）⇒ **`get_frame_at` 等调用方一行未改**。
         self.preview_cache = FrameCache(self.max_cache_size)
         self.raw_frame_cache = FrameCache(self.max_raw_cache_size)
+        # 多轨预览：非活动素材保留少量独立解码器，避免每帧反复 open_video。
+        from app.core.preview_source_pool import PreviewSourcePool
+        self._aux_preview_pool = PreviewSourcePool(3)
         self.proxy_preview_enabled = True
         self.preview_quality = 'high'
         self.render_mode = RenderMode.SOFTWARE
@@ -587,6 +591,10 @@ class PreviewManager(QObject):
                     f"无法打开视频文件（缺少 opencv-python，预览/播放不可用）: {video_path}"
                 )
                 return False
+
+            pool = getattr(self, "_aux_preview_pool", None)
+            if pool is not None:
+                pool.release(video_path)
 
             cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG)
             if not cap.isOpened():
@@ -1204,6 +1212,27 @@ class PreviewManager(QObject):
                 self.preview_cache.popitem(last=False)
         return qimage
 
+    def get_frame_from_source(self, video_path: str, time_sec: float,
+                              effects: Optional[Dict] = None) -> Optional[QImage]:
+        """多轨预览出入口：活动源沿用主解码器，非活动源用有界辅助解码池。
+
+        不切主预览源 ⇒ 不触发 open_video 的 release/重开。辅助源与主源同样
+        按预览质量缩放并应用 effects，命中其 raw/render LRU 时无需再解码。
+        """
+        if not CV2_AVAILABLE or not video_path:
+            return None
+        with self._lock:
+            active = self._video_source
+            active_cap = self._video_capture is not None and (
+                not hasattr(self._video_capture, "isOpened") or self._video_capture.isOpened()
+            )
+        if active and active_cap and os.path.normcase(os.path.abspath(active)) == os.path.normcase(os.path.abspath(video_path)):
+            return self.get_frame_at(time_sec, effects=effects)
+        pool = getattr(self, "_aux_preview_pool", None)
+        if pool is None:
+            return None
+        return pool.get_frame(video_path, time_sec, self, effects)
+
     def preload_range(self, start_time: float, end_time: float):
         """预加载指定时间范围内的帧（参考 Olive 增量渲染策略）"""
         if self._preloader_thread and self._enable_preloading:
@@ -1695,7 +1724,16 @@ class PreviewManager(QObject):
     def clear_preview_cache(self):
         with self._lock:
             self.preview_cache.clear()
+        pool = getattr(self, "_aux_preview_pool", None)
+        if pool is not None:
+            pool.clear_rendered()
         logger.info("预览缓存已清理")
+
+    def close_aux_sources(self) -> None:
+        """释放多轨辅助解码器池（切换工程或退出时调用，不碰主解码器）。"""
+        pool = getattr(self, "_aux_preview_pool", None)
+        if pool is not None:
+            pool.close_all()
 
     def get_cache_stats(self) -> Dict[str, Any]:
         memory_stats = self._memory_pool.get_stats() if self._memory_pool else {}
@@ -1738,6 +1776,9 @@ class PreviewManager(QObject):
         self._cleanup_timer.stop()
         self._close_video()
         self.clear_preview_cache()
+        pool = getattr(self, "_aux_preview_pool", None)
+        if pool is not None:
+            pool.close_all()
         self._memory_pool.clear() if self._memory_pool else None
         gc.collect()
         logger.info("预览管理器已关闭")

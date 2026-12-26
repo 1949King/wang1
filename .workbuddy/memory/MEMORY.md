@@ -116,6 +116,7 @@
 - `git filter-repo` 跑完会**移除 origin 远端配置**：之后要 `git remote add origin …` 再 `fetch`，用 `--force-with-lease=main:<远端当前提交>` 推送；`core.sshCommand`（443）是本地配置，会保留。
 - 🔴 **3D 动作轨迹（`riggedHumanoid.ts` 的 `MOTION_*`）写关键帧时头必须反向抵消躯干**：头是 spine 子节点，世界俯仰 ≈ `abdomenX+spineX+headX`、侧倾 ≈ `abdomenZ+spineZ+headZ`；顺着写就是「脖子带头乱晃」。该文件在冻结区 `stage3d-core` 且受体积守卫（只改数值、不加行）。回归测试 `riggedHumanoidMotion.test.ts`。🔴 **改 3D 动作必须在真模型上量**（加载 bodykun.glb + `applyPoseToGLBResolved` 等价变换，量头部朝向 / 手的位置）：2026-12-03 一修只验关节数值，用户看了说「还是不对」；且「头强行掰平」「靠上臂内旋摆手」两种修法观感都不自然。校准：右臂 `rShoulderZ` ≈ -110° + 肘 80° 时手在头部高度。
 - **只改前端时给已安装软件打补丁，不用重新出包**：安装版从 `C:\Program Files\拾光剪影\_internal\vendor\shiguang-canvas\dist` 直接读画布界面。做法：确认软件没在运行 → 把该文件夹原地改名备份（不删）→ 拷入新的 `vendor\shiguang-canvas\dist` → 用 `canvas_runtime.dist_integrity_problem(路径)` 校验返回 `None`。程序本体（Python）改了才必须重新出包。2026-12-03 实操通过，旧文件留在 `dist.bak_20261203`。
+- **Python 改动打安装版补丁（§40.88，2026-12-26）**：安装版 `C:\Program Files\拾光剪影` 是 PyInstaller onedir 冻结，业务代码在 exe 的 PYZ，不能只拷 .py；先 `build_release.py` 重建 dist，再备份安装版 exe/_internal/runtime，覆盖 exe + `_internal`（同时恢复 `_internal/app/data/logs/cache/models` 保用户数据，顶层数据目录不动），并同步完整 `runtime`（旧安装版 runtime 可能只有 DLL、缺 Python 包；缺了自检只剩 7/26）。新版自检 26/26 后再启动验证。备份/回滚记录见 `.workbuddy/patches/installed_4.47.1_20261226/PATCH_REPORT.md`。
 
 ## 八、2026-12-13 补齐清单审计的持久结论
 - 🔴 **后端普遍超前前端 1~2 个版本**：`/host/canvas-cache`（`canvas_node_cache.py` 指纹已沿上游传播）、
@@ -152,7 +153,7 @@
 - 拦截片段编辑要落在 **editor_module 的 4 个修改入口**（trim 提交 / 按 ID 删 / 切分 / 多选删除），
   **不要**指望 `track["locked"]` 自己生效 —— 它历史上只被轨道拖拽排序消费。
 - 轨道状态进工程用白名单 `TRACK_PERSIST_KEYS`，读回**只改字段、不新建/不删除轨道**，坏项逐项跳过。
-- 静音/独奏的「不该出声」判定用 `muted_track_indices()`；导出侧还没接线（导出收集器目前只看轨道类型）。
+- 静音/独奏的「不该出声」判定统一走 `timeline_track_state.effective_track_volume()`（`EditorModule._track_volume_for_clip` 委托它）：命中返回 0.0，否则取轨道音量（缺值 1.0，显式 0 不再回退）；预览每帧与导出（主轨 `volume=0`、独立音轨 collector 跳过）都消费同一判定（2026-12-26，§40.63）。
 
 ## 十二、GPU 独占（2026-12-13）
 - `app/core/gpu_gate.py` 是进程级单飞闸，**默认关闭**（`SG_GPU_EXCLUSIVE=1` 才生效）；关闭时全 no-op。
@@ -202,7 +203,7 @@
 - `Stage3D` 接线走 `useStage3dSceneIO`（保存基线快照、apply 时 pushUndo+写 setters）；`staleProp` 判定必须包含 `userData.kind/modelId/dimsKey/color`，否则 patch 改尺寸/改色/换模型不会重建 Three 对象。
 - `makeProp` 旧几何已抽到 `stage3dPropFactory.ts`，Stage3D 4590/4653（上限）；以后新增接线先看行数，不要再往 Stage3D 塞大块逻辑。本次有限解冻仅接线，已重锁 121 项。
 - Agent 动作：`stage3dSceneExport` / `stage3dSceneExportPatch`（read/免费）、`stage3dSceneApply`（safe/canvas_write/免费，scene|patch + expectedRevision + dry_run）。`stage3dModelScene` 保留但只追加/清模型库实例，不等同整场景替换。
-- 未做：actor.route 未入 SceneSpec；envEquirect 不替换；碰撞仅 warning。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。
+- 未做：actor.route 未入 SceneSpec；envEquirect 不替换；碰撞仅 warning（**route/envEquirect 已由 §二十二 A3 解决**）。SceneSpec v0.1 是后续 Code2Video 适配器/资产包/版本记忆的共同契约，改动必须升版本并更新 `test_stage3d_model_library.py`/前端测试。
 - 真实界面点击验收（2026-12-19 通过）：`app/temp/_ui_verify_6_inproc.py` 单进程（线程静态服务指向 `vendor/shiguang-canvas/dist` + Playwright 无头），25 项全 PASS、EXIT=0；截图 `app/temp/_ui_3d_{initial,library,applied,swapped,final}.png`。**验收必踩三坑**：① 首屏 `ComplianceGate`（`.sg-cg-mask`）挡点击 → 先滚 `.sg-cg-body` 到底再点 `.sg-cg-foot button.primary`；② 模型库标题被 CSS `text-transform: uppercase` 成 `BLENDER`，断言别写 `Blender`；③ 应用场景后等 ~1s 再截图（rAF 同步前拍到旧材质，会误判 color 未生效）。console `ERR_CONNECTION_REFUSED` 是独立验证未起 18765 桥，不算失败。detached 子进程/后台任务会被会话沙箱与会话重启杀掉 → 静态服务必须内嵌单进程。
 
 ## 十八、SceneSpec JSON 代码适配器 + 代码成片节点场景模式（2026-12-18）
@@ -215,5 +216,64 @@
 - 角色投递 `stage3dCast.castActorFromCharacter` 现在写 `assetId="character:<id>"`（无 id 才退回 `humanoid:<variant>:<hairStyle>`）；`sceneSpec.assetIdForActor` 优先保留 actor.assetId；`parseAssetId("character:...")` 返回 `{kind:"actor",characterId}`；同一 variant/hairStyle 的不同角色靠 character id 区分，patch 才能只命中目标。
 - `stage3dModelLibrary.getModelAssetManifest(modelId)`：`assetId=model:<id>`、version 默认 1.0.0、slots 默认 ["color"]、anchor ground、license builtin-procedural、parametric（基础矩形）。`MODEL_ASSET_VERSION` 真源在此；SceneSpec 模型实体带 `assetVersion`，默认 1.0.0，非法格式 warning 回退默认。
 - `normalizeSceneSpec(...,{knownCharacterIds})`：传入已知角色表时未知 character 报 `UNKNOWN_CHARACTER`；`stage3dSceneIO` 自动取 store.characters（空表=只做结构校验，离线可用）。
-- 换资产：`Stage3D.swapLibraryModel` 保留位置/旋转/缩放（基础矩形之间保留 dims；非基础矩形清 dims），模型库面板由 `selectedModel`/`onSwap` 显示「换资产：当前选中…」模式；`staleProp` 触发重建。仅 kind=model 支持。
+- 换资产：`Stage3D.swapLibraryModel` 保留位置/旋转/缩放（基础矩形之间保留 dims；非基础矩形清 dims），模型库面板由 `selectedModel`/`onSwap` 显示「换资产：当前选中…」模式；`staleProp` 触发重建。仅 kind=model 支持（**已由 §二十二 A4 扩展到角色/旧几何**）。
 - 本次改到冻结的 Stage3D.tsx / stage3dCast.tsx / stage3dCast.test.ts，按用户 T1.5 要求有限解冻并重锁 121 locks；Stage3D 4619/4653。测试：vitest 974 passed / 85 files；tsc 37=基线；build 成功。
+
+## 二十、统一模型能力注册表 + 沙箱威胁模型 + 本地资产记忆（T2.1/T1.2/T2.3，2026-12-19）
+- 模型能力表分层，**不要合并成新真源**：`app/core/ai/model_capability_registry.py` 只读聚合 `provider_caps` / `video_gen.VIDEO_MODELS` / `diffsynth_image` + `diffusers_image` / `local_family_catalog`。要改模型字段回各自原表改，registry 自动跟随；registry 只做查询与自检（`select_models` 不是路由，路由仍归 `provider_caps.resolve_order` / 执行规划器）。
+- registry id 是**命名空间 id**（`provider:` / `local:video:` / `local:image:` / `family:`），同时接受原表 id 查找；`asset_id == id`，T2.3 记忆沿用同一身份。诚实值域：`installed` 三态 `True/False/None`（None = 未探测，不是「确认没下载」）；`version=""` + `version_source="unknown"` 表示无版本号，**禁止按仓库名猜**；`local:local` 是 FFmpeg 色块占位，不得当画质模型宣传。
+- T1.2 是**威胁模型 + 默认拒绝闸**，不是沙箱实现：`docs/沙箱威胁模型.md`（`scene-js-sandbox-v1`，C1–C12 准入、NO-GO）与 `app/core/ai/scene_sandbox_policy.py` 必须同步；`ARBITRARY_JS_ALLOWED=False` 硬编码，`SHIGUANG_SCENE_JS_SANDBOX=1` **不生效且记 warning**。要改 GO 必须同时改代码 + 文档 + 测试并留评审记录，不能靠环境变量。测试会断言文档里每个控制 ID/标题与代码一致。
+- `app/core/neural/local_asset_memory.py` 的指纹是**元数据指纹**（相对路径 + 大小 + mtime 的 SHA-256，上限 2 万文件），只能发现「文件变过」，**不能证明权重等于官方版本，也不能防同大小替换**；对外措辞不要写成内容哈希。默认落 `data/local_asset_memory.json`（gitignore），`SHIGUANG_ASSET_MEMORY_PATH` 仅供测试/隔离；schema 改动必须升 `SCHEMA_VERSION`，否则旧文件按空账启动。
+- 三项的验收口径：新增测试 `test_model_capability_registry.py`(10) + `test_scene_sandbox_policy.py`(7) + `test_local_asset_memory.py`(13) 全绿；`stability_gate` 无新增、`frozen_zone_guard` 121 locks、`check_file_size` 无新增债务。T2.3 只提供 `refresh()/status()`，**UI/启动自动刷新钩子尚未接**，不要声称「界面会显示版本变化」。
+## 二十一、SceneSpec 增量通道三条铁律（A1/A2/A5，2026-12-19）
+- 🔴 **patch 与 scene 都带 `schemaVersion:"0.1"` ⇒ 判类型必须先看 `ops`**：`looksLikeSceneSpec` 必须排除 `Array.isArray(obj.ops)`，`parseSceneCodeInput` 遇 patch 必须返回 `PATCH_NOT_SCENE`。否则节点会把 patch 当「无 entities 的合法场景」应用，**直接清空整场**。节点应用顺序固定：先 `looksLikeScenePatch` → patch 通道，再 scene 通道。
+- 🔴 **merge 只加/改，不删**：`mergeSceneSpec` 同 id 浅合并、新 id 追加、base 独有保留；删除只走 patch `remove_entity/remove_camera`。incoming 内重复 id、未知资产整包拒绝；stage 是部分合并（只给 aspect 不重置 fov/机位）。默认 `mode:"replace"` 行为必须逐键不变，merge 是显式 opt-in。Agent 想「只加一张桌子」时用 `mode:"merge"`，别回传整场。
+- 🔴 **空集合 ≠ 未提供**：`knownCharacterIds: new Set()` 表示「角色库已加载但为空」→ 含 `character:` 时 warning `CHARACTER_LIBRARY_EMPTY`；`requireKnownCharacters:true` 升级 error（Agent 固定严格）；完全不传集合才是「显式结构校验、离线可用」。`stage3dSceneIO` 必须始终从 store 构造集合，**禁止再把空数组传成 `undefined` 来假装校验过**。
+- 节点「⤴ 导出增量 patch」直接用既有 `requestStage3dScenePatch`，3D 未挂载明确失败、不缓存；本轮未碰 `Stage3D.tsx`，冻结区仍 121 locks。全量 vitest 989 passed；tsc 存量 37 不变。
+
+## 二十二、Stage3D 解冻三条边界（A3/A4/D1，2026-12-19）
+
+- 🔴 **route 只属于 actor，且导入不自动播放**：`SceneEntity.route={points,shape,speed,loop}`；坏点逐条 warning 丢弃、无有效点丢整条、>64 截断、非 actor 带 route 报 `ROUTE_IGNORED`。`sceneSpecToStageState` 固定 `playing=false`（导入是布置不是开演），`loop=false` 只影响 Stage3D 播放在终点停住。不要在 SceneSpec 里写播放进度。
+- 🔴 **envEquirect 只收本地光栅**：仅 `data:image/(png|jpeg|webp|avif)`、`blob:`、`/assets/`（拒 `..`）；`https://`/`data:text/html`/`javascript:` 一律 `ENV_EQUIRECT_REJECTED`，不下载不代理。SceneSpec 的 `undefined` = 保留现有全景图，**没有清空字段**；要清空只能 patch `set_stage` 或界面。`blob:` 跨会话会失效，不能当持久资产。
+- 🔴 **换资产必须整实体重建**：只保留 `id/name/position/rotationY/scale` + 目标目录色；`pose/variant/hairStyle/route` 等角色专属字段随 kind 丢弃，`dims` 仅基础矩形族保留。未知 modelId 返回 `null`，调用方保持原实体，**禁止静默换 cube**。纯函数 `convertActorToLibraryModel` 在 `stage3dModelLibrary.tsx`（非冻结），Stage3D 只接线。
+- **D1 预览帧是只读、不排队**：`requestStage3dScenePreview(maxWidth)` 未挂载/未就绪直接失败（`STAGE_NOT_MOUNTED`/`PREVIEW_NOT_READY`），宽度夹 64–640；Stage3D 的 `renderFrame` 负责离屏渲染，`capture()` 只负责截图回调。预览不要写回场景、不要复用为导出产物。
+- 本轮改到冻结 `Stage3D.tsx`（4567/4653），已 `--update` 重锁 121；全量 vitest 997 passed、tsc 存量 37、vite build 通过、stability 242/251、file_size 无新增。以后再加 Stage3D 逻辑先看行数余量。
+
+## 二十三、模型能力表 / 候选路由（E1/E2，2026-12-19）
+
+- 🔴 **模型清单只有一份真源**：`app/core/ai/model_capability_registry.py`。前端 `modelCapabilities.ts` 只 fetch `/host/model-capabilities` 并展示，**禁止在前端另抄模型 id / 能力 / 中文 mode 标签**（`mode_labels` 由后端下发，缺失才回落 id）。要加模型回原注册表加，registry 自动跟随。
+- 🔴 **`installed:null` = 未探测，不是「没下载」**：展示口径固定为「云端 / 已下载 / 不在盘 / 未探测」。`verified` 四档（已验证/未验证/已阻断/未评估）也不得合并成布尔。
+- 🔴 **`/host/model-route` 不是最终路由**：`select_models()` 只回答「谁满足」，返回 `kept + dropped[{id,reasons}]`；最终选谁仍归 `execution_planner` / `provider_caps.resolve_order`。未知 mode/capability/runtime、非数字/负数时长或 limit **必须 400**，不许静默返回空候选让用户误以为「没有模型」。
+- **能力表快照只 collect 一次**：`snapshot()` 复用 `_matrix_of(rows)` / `_violations_of(rows)`；不要再分别调 `matrix()` + `collect_models()` + `violations()`（三次文件系统探测，三份数据可能漂移）。
+- **面板是只读观测入口**：`ModelCapabilityPanel.tsx` 挂在非冻结的 `ExecutionBiasChip` 内，点击才拉取、不轮询、不下载、不触发生成，也不提供启停/改路径。`bias<=24` 时试算只看已下载本地权重；其余档位保留未下载候选并说明「最终选谁由执行规划器决定」。
+- 实测：后端 7 项路由测试 + 注册表/规划器 29 passed；前端新增 23 项，全量 1020 passed / 88 files；tsc 存量 37 零新增；vite build 通过；stability 242/251；file_size 无新增；frozen 121 locks intact（本轮未改冻结文件）。
+
+## 二十四、2026-12-26 第二组（画布侧）三条持久约束
+
+- **2026-12-26 仅一次授权解冻 `canvas-magnetic-intent` 做 MultiSelectToolbar 接线**：CanvasShell.tsx 只改 `onBatchGenerate` prop 类型 + 把 `<MultiSelectToolbar>` 移入 `<ReactFlow>` children（3279 行）；用 `useReactFlow().flowToScreenPosition` + `useViewport` 拿到真实视口坐标。**磁吸几何/阈值/卡片尺寸仍未解冻**，后续改 CanvasShell 需重新取得授权；改完已 `--update` 重锁 121 项。
+- **批量生成共用单节点进度口径**：`nodeGenerationProgress.ts` 的 `applyNodeGenerationProgress` / `generatableTargets` 是唯一实现；`App.onBatchGenerate(targetIds?)` 初态必须 `queued`，轮到当前才 `generating`，中断时剩余 queued 落 `cancelled`；不要恢复成一次性全刷 generating。
+- **入轨镜号与本地快通道**：`editorIngress.sortNodesForIngest` 只把 kind=shot 且正整数 shotNumber 的节点按镜号稳定升序放前；`/inbox_file/<name>` 引用直接 POST `/ingest_path`，后端 `canvas_bridge._resolve_inbox_reference` 解析（已在 inbox 不复制）。`shot_number` 必须经 `sendBlobToEditor` → `_handle_ingest` → `ingest_local_file` → `emit_canvas_to_editor` 全链路透传；`ingest_local_file` 现在能识别 mp3/wav 等音频扩展名（此前误判 image）。
+
+- **拖动预览**：显示同步不要回发定位；连续事件只更新最新待取时间，不重启已有的限频定时器。PySide6 的 `QImage.constBits()` 是缓冲区，按 `bytesPerLine()` 去填充，不能用旧绑定的 `setsize()`。参见 §40.64。
+- **多轨预览解码器池**：`PreviewManager._aux_preview_pool` 只缓存非活动源（默认最多 3 个），`get_frame_from_source` 活动源委托冻结 `get_frame_at`，其他源走池；`EditorModule._render_timeline_frame` 多轨底轨走主源、上层走池。辅助源顺序游标 `gap==0` 必须直接 `read()`（否则每帧 seek）；池清 rendered 不清 raw，`shutdown()` 释放全部源。参见 §40.66。
+- **画布前端产物需手动重编**：`vendor/shiguang-canvas/dist` 被 gitignore；改 `canvas-core/src` 后必须 `cd vendor/shiguang-canvas && node node_modules/vite/bin/vite.js build`，并查 `canvas_runtime.dist_integrity_problem()`。本地视频生成前端一律 `async:true`，后端 `canvas_gen_jobs.submit(kind="video")` + 既有轮询；取消只停止等待，GPU 推理本身不保证即时中断。参见 §40.68。
+- **安全/协作修复纪律**：目录白名单一律用 normcase+commonpath（禁止 startswith）；会话令牌必须 HMAC；团队首个 owner 必须原子注册；MCP/Agent 事件从后台线程回 GUI 必须走 Qt Signal。参见 §40.72（第一批；手动精剪异步、任务中心、插件隔离等仍待下批）。
+- **任务/插件/Ollama 纪律**：任务取消需同时处理 RUNNING 与 PENDING 且完成回调读真实状态；插件模块名必须带哈希命名空间；Ollama 配置写用锁+`os.replace` 原子化。参见 §40.73。
+- **插件扫描前预检**：`plugin_loader._static_plugin_precheck` 先用 AST 拒绝危险导入/调用并要求顶层 `Plugin` 类，再允许 `exec_module`；手动精剪/任务中心定时器/模板已见 §40.74。
+- **邮件密钥**：SMTP/邮件服务配置只用 `.enc.json` + `secure_store`；`register_with_email` 的服务层校验不可被 UI 绕过（§40.76）。
+- **文案/商店异步纪律**：LLM/商店网络调用必须经 QObject Signal 回 GUI 线程；`_CopywritingRelay` / `_store_fetch_signal` 是落点。参见 §40.77。
+- **诊断/登录异步纪律**：环境检测只能返回纯数据，由 `_diag_ready` 回主线程渲染；登录耗时校验走 `_login_result_signal` 回主线程。参见 §40.78。
+- **文案取消语义**：`_copy_cancel_btn` 仅置位 `_copy_import_cancel/_copy_llm_cancel` 丢弃结果，不中断 OCR/HTTP；`DeviceFingerprint` 构造不做 WMI，无需异步化构造函数。参见 §40.79。
+- **加密不可降级**：`secure_store.save_secure_json` 无 Fernet 时会写明文；任何声称加密的配置保存前必须检查 `get_fernet()`。跨模块回归见 `app/tests/test_cross_module_regressions.py`（§40.80）。
+- **全量测试环境**：pytest 前需把 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`/`HOME` 指到 `.workbuddy/tmp` 可写隔离目录，否则用户目录权限会造成假失败。既有 2 基线失败见 §40.81。
+- **启动期用户目录回退**：受限环境里 Python 写 `~/.video_editor_cache` / `%APPDATA%` 会被拒，AI 画布 `CharacterStore()` 构造即抛 PermissionError。入口现经 `app.core.app_user_dirs.ensure_writable_user_dirs()` 统一把四个用户路径切到项目 `data/user_home`；不要在冻结的 `character_management_module.py` 里另修补，见 §40.82。
+- **导入栏拖放**：左侧导入栏使用 `import_drop_area.ImportDropCard`（acceptDrops + drag/drop 事件），只收真实存在的 MP4/AVI/MOV/MKV/WebM；拖放与「导入视频」按钮共用 `_import_video_file`，不要只加时间线 drop，也不要再让拖放弹 QFileDialog。见 §40.83。
+- **QThread 生命周期铁律**：运行中的 QThread 绝不能丢最后一个 Python 引用（不要 quit 后立刻 `_worker=None`；`wait` 超时也不能清）。`clip_widget` 的缩略图调度在旧 worker 运行时改为 pending 重试，超时线程进 `_RETIRED_MEDIA_WORKERS` 持有到 finished。分割片段自退根因见 §40.84。
+- **预览轴/逐帧定位（§40.85）**：时间线暂停时鼠标 hover 只发 `preview_hovered`，由 Editor 用 `preview_only=True` 临时渲染并恢复正式状态；单击片段/音频轨在 release 且 `_did_edit_drag=False` 时调用 `seek_to_global_pos`，拖动/trim/刀片/关键帧优先，Ctrl/Shift 不 seek。注意 `_start_timeline_playback/_play_pause` 是冻结符号，勿再加清理钩子；预览轴与正式播放头必须分离。
+- **显式导入自动画幅（§40.86-87）**：`SequenceFormat.default()` 是 9:16；`_import_video_file`、`_on_files_dropped` 显式导入必须调用 `_adapt_sequence_format_to_video(..., force=True)`，无论工程是否已有旧片段，都按本次视频真实显示宽高（含旋转元数据）生成任意比例画幅并刷新导出下拉/徽标。`_add_clip_to_timeline` 默认非强制仅空工程兜底，AI 内部入轨不扰动已有画幅。导出参数页首次创建不得再调用 `_apply_manju_portrait_preset`，必须走 `_init_export_panel_from_current_format()` 继承当前画幅，否则打开导出页会把自动画幅覆盖成 9:16/16:9。
+
+## 二十五、`.venv312` 已恢复 Python 3.12.10（2026-12-26）
+
+- 🔴 `.venv312` 现在可直接运行：`D:\拾光剪影\.venv312\Scripts\python.exe` = Python 3.12.10，PySide6 6.10.2、torch 2.6.0+cu124（CUDA 可用）、pytest 9.1.1。基础解释器放回 `C:\Users\Administrator\AppData\Local\Programs\Python\Python312`；**没有改 `pyvenv.cfg`、没有重建 venv、没有重装 site-packages**。该目录是工作区外的用户目录，换机/清理后需恢复（可重新用 uv standalone 3.12.10 复制到同路径）。
+- 官方 python.org 安装器在本机静默安装会 0x80070005；uv 0.14.0 的 `uv python install 3.12.10 --install-dir .workbuddy\tmp\uv-python --no-bin --no-registry` 可成功（UV_CACHE_DIR 放工作区）。`.workbuddy\tmp` 留存 installer/uv/standalone。
+- 正式回归请用 `.venv312\Scripts\python.exe -m pytest`（标准 12 文件回归 114 passed in 3.06s）；`.workbuddy\tmp\py314-pytest` 的 3.14 应急副本不要再当正式环境。bundled ffmpeg 8.0.1 在非交互 stdin 管道下配合 filter 链可能挂起，单条命令加 `-nostdin` 或使用系统 ffmpeg 9.0 可避免（环境差异，非本轮代码）。

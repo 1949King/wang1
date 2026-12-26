@@ -16,6 +16,7 @@
 import os
 import json
 import logging
+import threading
 
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -23,12 +24,17 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QApplication,
     QMessageBox, QFileDialog,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QObject, Signal
 
 from .base_module import BaseModule
 from .core import EventType
 
 logger = logging.getLogger("AI短剧编辑器.copywriting")
+
+
+class _CopywritingRelay(QObject):
+    """把后台 LLM 结果排队回 GUI 线程。"""
+    done = Signal(object)
 
 
 class CopywritingModule(BaseModule):
@@ -71,6 +77,7 @@ class CopywritingModule(BaseModule):
             }
         """)
         video_import_btn.clicked.connect(self._import_video)
+        self._import_video_btn = video_import_btn
         video_import_layout.addWidget(video_import_btn)
         video_import_layout.addStretch()
         input_layout.addLayout(video_import_layout)
@@ -141,7 +148,16 @@ class CopywritingModule(BaseModule):
             }
         """)
         generate_btn.clicked.connect(self._generate)
+        self._generate_btn = generate_btn
         btn_row.addWidget(generate_btn, 2)
+        self._copy_cancel_btn = QPushButton("取消生成")
+        self._copy_cancel_btn.setStyleSheet(
+            "QPushButton{background:#a33a3a;color:#fff;border:none;border-radius:8px;padding:12px 16px;font-size:13px;}"
+            "QPushButton:hover{background:#c44a4a;}"
+        )
+        self._copy_cancel_btn.clicked.connect(self._cancel_copy_generation)
+        self._copy_cancel_btn.hide()
+        btn_row.addWidget(self._copy_cancel_btn)
         
         push_btn = QPushButton("📋 推送到剪辑模块")
         push_btn.setStyleSheet("""
@@ -319,62 +335,92 @@ class CopywritingModule(BaseModule):
         """
     
     def _import_video(self):
-        """导入视频并进行真实帧提取和元数据分析"""
-
+        """导入视频：元数据与抽帧/OCR 在后台线程完成，结果回主线程展示。"""
+        if getattr(self, "_copy_import_running", False):
+            QMessageBox.information(self, "提示", "视频分析进行中，请稍候。")
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self, "选择视频文件", "",
             "视频文件 (*.mp4 *.avi *.mov *.mkv *.webm)"
         )
-
         if not file_path:
             return
+        self._copy_import_running = True
+        self._copy_import_cancel = False
+        self._show_copy_cancel(True)
+        import_btn = getattr(self, "_import_video_btn", None)
+        if import_btn is not None:
+            import_btn.setEnabled(False)
+        relay = getattr(self, "_copy_import_relay", None)
+        if relay is None:
+            relay = _CopywritingRelay(self)
+            relay.done.connect(self._on_copy_import_done)
+            self._copy_import_relay = relay
 
-        try:
-            video_name = os.path.basename(file_path)
-            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-
-            # 尝试用 OpenCV 读取视频元数据
-            fps, total_frames, duration_sec, width, height = 0, 0, 0, 0, 0
-            has_cv2 = False
+        def _work():
             try:
-                import cv2
-                has_cv2 = True
-                cap = cv2.VideoCapture(file_path)
-                if cap.isOpened():
-                    fps = cap.get(cv2.CAP_PROP_FPS)
-                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                    duration_sec = total_frames / fps if fps > 0 else 0
-                    cap.release()
-            except ImportError as e:
-                logger.debug(f"cv2 未安装，跳过视频元数据读取: {e}")
+                video_name = os.path.basename(file_path)
+                file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+                fps, total_frames, duration_sec, width, height = 0, 0, 0, 0, 0
+                has_cv2 = False
+                try:
+                    import cv2
+                    has_cv2 = True
+                    cap = cv2.VideoCapture(file_path)
+                    try:
+                        if cap.isOpened():
+                            fps = cap.get(cv2.CAP_PROP_FPS)
+                            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                            duration_sec = total_frames / fps if fps > 0 else 0
+                    finally:
+                        cap.release()
+                except ImportError as e:
+                    logger.debug(f"cv2 未安装，跳过视频元数据读取: {e}")
+                if getattr(self, "_copy_import_cancel", False):
+                    relay.done.emit({"cancelled": True})
+                    return
+                info_parts = [f"已导入视频: {video_name}", f"大小: {file_size_mb:.1f}MB"]
+                if duration_sec > 0:
+                    mins, secs = divmod(int(duration_sec), 60)
+                    info_parts.append(f"时长: {mins}分{secs}秒")
+                if width > 0:
+                    info_parts.append(f"分辨率: {width}x{height}")
+                if fps > 0:
+                    info_parts.append(f"帧率: {fps:.1f}fps")
+                video_content = self._analyze_video_content(file_path, fps, total_frames, duration_sec)
+                if getattr(self, "_copy_import_cancel", False):
+                    relay.done.emit({"cancelled": True})
+                    return
+                relay.done.emit({
+                    "success": True, "cancelled": False, "info_parts": info_parts,
+                    "has_cv2": has_cv2, "video_content": video_content,
+                })
+            except Exception as e:
+                relay.done.emit({"success": False, "cancelled": False, "error": str(e)})
 
-            # 构建视频信息字符串
-            info_parts = [f"已导入视频: {video_name}", f"大小: {file_size_mb:.1f}MB"]
-            if duration_sec > 0:
-                mins, secs = divmod(int(duration_sec), 60)
-                info_parts.append(f"时长: {mins}分{secs}秒")
-            if width > 0:
-                info_parts.append(f"分辨率: {width}x{height}")
-            if fps > 0:
-                info_parts.append(f"帧率: {fps:.1f}fps")
+        threading.Thread(target=_work, daemon=True, name="copy-import").start()
 
-            self._video_info_label.setText(" | ".join(info_parts))
-            if not has_cv2:
-                self._video_info_label.setText(
-                    self._video_info_label.text() +
-                    "\n💡 提示: 安装 opencv-python 可获取更详细的视频元数据"
-                )
-
-            # 尝试提取关键帧并做内容分析
-            video_content = self._analyze_video_content(file_path, fps, total_frames, duration_sec)
-
-            self._content_input.setText(video_content)
-            self._generate_from_video(video_content)
-
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"视频分析失败: {str(e)}")
+    def _on_copy_import_done(self, result: dict) -> None:
+        self._copy_import_running = False
+        import_btn = getattr(self, "_import_video_btn", None)
+        if import_btn is not None:
+            import_btn.setEnabled(True)
+        self._show_copy_cancel(bool(getattr(self, "_copy_llm_running", False)))
+        if result.get("cancelled"):
+            return
+        if not result.get("success"):
+            QMessageBox.warning(self, "错误", f"视频分析失败: {result.get('error', '')}")
+            return
+        self._video_info_label.setText(" | ".join(result.get("info_parts") or []))
+        if not result.get("has_cv2"):
+            self._video_info_label.setText(
+                self._video_info_label.text() + "\n💡 提示: 安装 opencv-python 可获取更详细的视频元数据"
+            )
+        video_content = result.get("video_content", "")
+        self._content_input.setText(video_content)
+        self._generate_from_video(video_content)
 
     def _analyze_video_content(self, file_path: str, fps: float, total_frames: int, duration_sec: float) -> str:
         """从视频提取关键帧并分析内容，提取元数据描述"""
@@ -397,37 +443,40 @@ class CopywritingModule(BaseModule):
         try:
             import cv2
             cap = cv2.VideoCapture(file_path)
-            if cap.isOpened() and fps > 0:
-                # 提取 3-5 个关键帧（开始、中间、结尾）
-                key_positions = []
-                if total_frames > 0:
-                    key_positions = [
-                        int(total_frames * 0.1),
-                        int(total_frames * 0.5),
-                        int(total_frames * 0.9),
-                    ]
+            try:
+                if cap.isOpened() and fps > 0:
+                    # 提取 3-5 个关键帧（开始、中间、结尾）
+                    key_positions = []
+                    if total_frames > 0:
+                        key_positions = [
+                            int(total_frames * 0.1),
+                            int(total_frames * 0.5),
+                            int(total_frames * 0.9),
+                        ]
 
-                ocr_texts = []
-                for pos in key_positions:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
-                    ret, frame = cap.read()
-                    if ret and frame is not None:
-                        # 尝试 OCR 识别
-                        try:
-                            import easyocr
-                            reader = easyocr.Reader(['ch_sim', 'en'], gpu=False, verbose=False)
-                            results = reader.readtext(frame)
-                            texts = [r[1] for r in results if r[2] > 0.5][:5]
-                            ocr_texts.extend(texts)
-                        except (ImportError, Exception):
-                            # 无 OCR 时用帧统计信息
-                            pass
-
+                    ocr_texts = []
+                    reader = None
+                    for pos in key_positions:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+                        ret, frame = cap.read()
+                        if ret and frame is not None:
+                            # 尝试 OCR 识别（Reader 只加载一次，不在每帧重复加载模型）
+                            try:
+                                if reader is None:
+                                    import easyocr
+                                    reader = easyocr.Reader(['ch_sim', 'en'], gpu=False, verbose=False)
+                                results = reader.readtext(frame)
+                                texts = [r[1] for r in results if r[2] > 0.5][:5]
+                                ocr_texts.extend(texts)
+                            except Exception:
+                                # 无 OCR 时用帧统计信息
+                                pass
+            finally:
                 cap.release()
 
-                if ocr_texts:
-                    # 取前3个关键词作为内容提示
-                    parts.append("画面包含关键词: " + "、".join(ocr_texts[:3]))
+            if 'ocr_texts' in locals() and ocr_texts:
+                # 取前3个关键词作为内容提示
+                parts.append("画面包含关键词: " + "、".join(ocr_texts[:3]))
         except Exception as e:
             logger.debug(f"视频内容分析失败: {e}")
 
@@ -650,6 +699,69 @@ class CopywritingModule(BaseModule):
         self._output_tabs.widget(2).setText(tags)
         self._output_tabs.widget(3).setText(script)
     
+    def _start_copy_llm(self, system_prompt: str, user_prompt: str, on_done) -> None:
+        """后台执行 LLM，完成/异常经 Qt Signal 回主线程。"""
+        if getattr(self, "_copy_llm_running", False):
+            return
+        self._copy_llm_running = True
+        self._copy_llm_cancel = False
+        self._copy_llm_callback = on_done
+        btn = getattr(self, "_generate_btn", None)
+        if btn is not None:
+            btn.setEnabled(False)
+            btn.setText("生成中…")
+        self._show_copy_cancel(True)
+        relay = getattr(self, "_copy_llm_relay", None)
+        if relay is None:
+            relay = _CopywritingRelay(self)
+            relay.done.connect(self._on_copy_llm_done)
+            self._copy_llm_relay = relay
+
+        def _work():
+            try:
+                raw = self._call_llm(system_prompt, user_prompt)
+                relay.done.emit({"cancelled": bool(getattr(self, "_copy_llm_cancel", False)), "raw": raw or ""})
+            except Exception as e:
+                logger.exception("[Copywriting] LLM 后台调用失败")
+                relay.done.emit({"cancelled": False, "raw": "", "error": str(e)})
+
+        threading.Thread(target=_work, daemon=True, name="copy-llm").start()
+
+    def _on_copy_llm_done(self, result: dict) -> None:
+        self._copy_llm_running = False
+        btn = getattr(self, "_generate_btn", None)
+        if btn is not None:
+            btn.setEnabled(True)
+            btn.setText("🚀 生成文案")
+        self._show_copy_cancel(bool(getattr(self, "_copy_import_running", False)))
+        if result.get("cancelled"):
+            return
+        cb = getattr(self, "_copy_llm_callback", None)
+        self._copy_llm_callback = None
+        if cb is not None:
+            try:
+                cb(result.get("raw") or "")
+            except Exception:
+                logger.exception("[Copywriting] LLM 结果回调失败")
+
+    def _cancel_copy_generation(self) -> None:
+        """用户取消：丢弃尚未回到主线程的 LLM 结果。"""
+        self._copy_llm_cancel = True
+        self._copy_import_cancel = True
+        btn = getattr(self, "_copy_cancel_btn", None)
+        if btn is not None:
+            btn.setEnabled(False)
+            btn.setText("取消中…")
+
+    def _show_copy_cancel(self, show: bool) -> None:
+        btn = getattr(self, "_copy_cancel_btn", None)
+        if btn is None:
+            return
+        if show:
+            btn.setEnabled(True)
+            btn.setText("取消生成")
+        btn.setVisible(bool(show))
+
     def _generate_from_video(self, video_content):
         """根据视频内容分析结果，调用 AI 生成文案"""
         platform = self._platform_combo.currentText()
@@ -666,32 +778,37 @@ class CopywritingModule(BaseModule):
         )
         user_prompt = f"视频内容概要：{video_content[:500]}\n平台：{platform}\n风格：{style}"
         
-        raw = ""
         if self._is_local_template_model():
             self._template_generate(video_content)
-            source = "template"
-        else:
-            raw = self._call_llm(system_prompt, user_prompt)
+            self._event_bus.emit(EventType.COPY_GENERATED, {
+                "title": self._output_tabs.widget(0).toPlainText(),
+                "description": self._output_tabs.widget(1).toPlainText(),
+                "source": "template",
+            })
+            self._save_to_history()
+            return
+
+        def _finish(raw):
+            source = "llm"
             if raw:
                 parsed = self._parse_llm_response(raw, video_content)
                 self._output_tabs.widget(0).setText(parsed["title"] or f"🔥 {video_content[:20]}，必看！")
                 self._output_tabs.widget(1).setText(parsed["description"] or f"关于{video_content[:30]}的精彩内容\n\n#短剧 #热门")
                 self._output_tabs.widget(2).setText(parsed["tags"] or "#短剧 #热门 #推荐")
                 self._output_tabs.widget(3).setText(parsed["script"] or f"[开场]\n{video_content[:50]}...\n[结尾]\n关注不迷路")
-                source = "llm"
             elif not self._confirm_template_fallback():
                 return
             else:
                 self._template_generate(video_content)
                 source = "template"
-        
-        self._event_bus.emit(EventType.COPY_GENERATED, {
-            "title": self._output_tabs.widget(0).toPlainText(),
-            "description": self._output_tabs.widget(1).toPlainText(),
-            "source": source,
-        })
+            self._event_bus.emit(EventType.COPY_GENERATED, {
+                "title": self._output_tabs.widget(0).toPlainText(),
+                "description": self._output_tabs.widget(1).toPlainText(),
+                "source": source,
+            })
+            self._save_to_history()
 
-        self._save_to_history()
+        self._start_copy_llm(system_prompt, user_prompt, _finish)
     
     def _generate(self):
         content = self._content_input.toPlainText().strip()
@@ -725,27 +842,27 @@ class CopywritingModule(BaseModule):
         )
         user_prompt = f"用户输入：{content[:500]}\n目标平台：{platform}\n文案风格：{style}"
         
-        raw = self._call_llm(system_prompt, user_prompt)
-        source = "llm"
-        if raw:
-            parsed = self._parse_llm_response(raw, content)
-            self._output_tabs.widget(0).setText(parsed["title"] or f"🔥 {content[:20]}，必看！")
-            self._output_tabs.widget(1).setText(parsed["description"] or f"关于{content[:30]}的精彩内容\n\n#短剧 #热门")
-            self._output_tabs.widget(2).setText(parsed["tags"] or "#短剧 #热门 #推荐")
-            self._output_tabs.widget(3).setText(parsed["script"] or f"[开场]\n{content[:50]}...\n[结尾]\n关注不迷路")
-        elif not self._confirm_template_fallback():
-            return
-        else:
-            source = "template"
-            self._template_generate(content)
-        
-        self._event_bus.emit(EventType.COPY_GENERATED, {
-            "title": self._output_tabs.widget(0).toPlainText(),
-            "description": self._output_tabs.widget(1).toPlainText(),
-            "source": source,
-        })
+        def _finish(raw):
+            source = "llm"
+            if raw:
+                parsed = self._parse_llm_response(raw, content)
+                self._output_tabs.widget(0).setText(parsed["title"] or f"🔥 {content[:20]}，必看！")
+                self._output_tabs.widget(1).setText(parsed["description"] or f"关于{content[:30]}的精彩内容\n\n#短剧 #热门")
+                self._output_tabs.widget(2).setText(parsed["tags"] or "#短剧 #热门 #推荐")
+                self._output_tabs.widget(3).setText(parsed["script"] or f"[开场]\n{content[:50]}...\n[结尾]\n关注不迷路")
+            elif not self._confirm_template_fallback():
+                return
+            else:
+                source = "template"
+                self._template_generate(content)
+            self._event_bus.emit(EventType.COPY_GENERATED, {
+                "title": self._output_tabs.widget(0).toPlainText(),
+                "description": self._output_tabs.widget(1).toPlainText(),
+                "source": source,
+            })
+            self._save_to_history()
 
-        self._save_to_history()
+        self._start_copy_llm(system_prompt, user_prompt, _finish)
     
     # ════════════════════════════════════════════════════════════════
     # 新增: 历史记录 + 推送到剪辑模块 (5.4 + 5.5)

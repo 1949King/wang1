@@ -1304,13 +1304,7 @@ class CharacterManagementModule(BaseModule):
         except Exception:
             logger.debug("canvas session token attach failed", exc_info=True)
         self._pending_canvas_url = url
-        try:
-            import urllib.request as _ur
-
-            _code = _ur.urlopen(url.split('?')[0], timeout=5).status
-            _diag('load_canvas url=%s http=%s' % (url, _code))
-        except Exception as _e:  # stability-gate: allow-swallow（诊断不得影响加载）
-            _diag('load_canvas url=%s http_err=%s: %s' % (url, type(_e).__name__, _e))
+        # 页面加载结果由 WebEngine 的 loadFinished 处理，不在 GUI 线程先发同步 GET。
         _ok_view = self._ensure_web_view()
         _diag('ensure_web_view -> %s' % _ok_view)
         if not _ok_view:

@@ -7,7 +7,7 @@
 `_POSTPROCESS_JOBS` / `_MODEL_PRELOAD_JOBS` 无法继续扩容；本模块独立新建，
 只在 `canvas_server.py`（非冻结）里挂端点，冻结区零改动。
 
-三条硬约束
+四条硬约束
 ----------
 1. **诚实进度**：上游 provider 是一次阻塞 HTTP，拿不到真实百分比时
    `progress` 必须保持 ``None``，只报 `stage` + `elapsed_ms`。
@@ -18,6 +18,8 @@
      阻塞中的 ``read()`` 随即抛错中断请求
    - 无论何种路径，取消后**结果一律丢弃、不落盘**
 3. **并发限流**：FIFO 队列 + 固定线程池，并发数取 ``SG_GEN_CONCURRENCY``（默认 3）。
+4. **产物真实性**：``done`` 之前必须过 ``assess_artifact``——媒体类任务若声称落盘，
+   本地文件必须真实存在且非空；否则判 ``failed`` 并给出可执行中文原因，绝不假成功。
 
 对外只需 5 个入口：``submit`` / ``get_job`` / ``list_jobs`` / ``cancel`` / ``queue_stats``。
 """
@@ -208,17 +210,120 @@ class StageReporter:
             self._job["note"] = str(text or "")
 
 
+# ── 产物真实性判定 ────────────────────────────────────────────────────
+# 为什么必须判：上游返回 ``ok=True`` 只代表「模型说成功」，不代表产物已落地或可读
+# （实测出现过「生成成功但素材入箱失败」）。这里在置 ``done`` 之前做一次可核验检查，
+# 宁可真失败也不假成功。
+_MEDIA_KINDS = ("image", "video", "audio")
+_DATA_URL_KEYS = ("image_data_url", "video_data_url", "audio_data_url", "data_url", "dataurl")
+_URL_KEYS = ("url", "image_url", "video_url", "audio_url", "remote_url", "result_url")
+#: 结果里可能嵌套子产物的键（批量分镜/分段视频）
+_NESTED_LIST_KEYS = ("segments", "results", "items", "outputs")
+#: 批量分段任务用的字段名，不在 gen_task_registry 的通用键表里
+_EXTRA_PATH_KEYS = ("local_path", "saved_path")
+
+
+def _extra_paths(node: Any) -> List[str]:
+    """补收集 ``local_path`` 等分段专用字段（递归进嵌套列表）。"""
+    out: List[str] = []
+    if not isinstance(node, dict):
+        return out
+    for key in _EXTRA_PATH_KEYS:
+        v = node.get(key)
+        if isinstance(v, str) and v.strip():
+            out.append(v)
+    for key in _NESTED_LIST_KEYS:
+        v = node.get(key)
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                out.extend(_extra_paths(item))
+    return out
+
+
+def _collect_result_paths(result: Dict[str, Any]) -> List[str]:
+    """收集结果里的本地路径（复用 gen_task_registry 的口径，再补嵌套列表）。
+
+    诚实：收不到就返回空列表，不猜、不硬塞远端 URL / data URL。
+    """
+    try:
+        from app.core.gen_task_registry import extract_result_paths
+    except ImportError:  # 兼容 core.* 旧导入路径
+        from core.gen_task_registry import extract_result_paths  # type: ignore
+    paths: List[str] = list(extract_result_paths(result))
+    paths.extend(_extra_paths(result))
+    for key in _NESTED_LIST_KEYS:
+        value = result.get(key)
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, dict):
+                    paths.extend(extract_result_paths(item))
+    seen = set()
+    uniq: List[str] = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def assess_artifact(result: Any, *, kind: str = "") -> Dict[str, Any]:
+    """判定一次生成结果是否「真有产物」。
+
+    返回 ``{"verified", "enforced", "kind", "paths", "message"}``：
+
+    * ``enforced``：本次判定是否具有否决权。只对**媒体类任务**（生图/生视频/生音频）
+      或**确实声称了本地路径**的结果生效，避免把流水线/工作流这类无媒体产物的任务误判。
+    * ``verified``：``True`` 有可核验产物；``False`` 声称落盘但文件缺失/为空；
+      ``None`` 无需核验（非媒体任务且无产物声明）。
+    * ``kind``：``local`` / ``inline`` / ``remote`` / ``none`` / ``unknown``。
+    """
+    if not isinstance(result, dict):
+        return {"verified": None, "enforced": False, "kind": "unknown", "paths": [],
+                "message": "上游未返回结果字典，无法核验产物"}
+    paths = _collect_result_paths(result)
+    if paths:
+        bad: List[str] = []
+        for p in paths:
+            try:
+                if not os.path.isfile(p):
+                    bad.append(f"{p}（不存在）")
+                elif os.path.getsize(p) <= 0:
+                    bad.append(f"{p}（空文件）")
+            except OSError as exc:
+                bad.append(f"{p}（无法读取: {exc}）")
+        if bad:
+            return {"verified": False, "enforced": True, "kind": "local", "paths": paths,
+                    "message": "产物未落地：" + "；".join(bad[:3])}
+        return {"verified": True, "enforced": True, "kind": "local", "paths": paths,
+                "message": f"产物已落地 {len(paths)} 个文件"}
+    for key in _DATA_URL_KEYS:
+        v = result.get(key)
+        if isinstance(v, str) and v.strip().lower().startswith("data:"):
+            return {"verified": True, "enforced": False, "kind": "inline", "paths": [],
+                    "message": "产物为内联数据（未落盘，前端可直接显示）"}
+    for key in _URL_KEYS:
+        v = result.get(key)
+        if isinstance(v, str) and v.strip().lower().startswith(("http://", "https://")):
+            return {"verified": True, "enforced": False, "kind": "remote", "paths": [],
+                    "message": "产物为远端链接（未落盘）"}
+    if str(kind or "").strip().lower() in _MEDIA_KINDS:
+        return {"verified": False, "enforced": True, "kind": "none", "paths": [],
+                "message": "上游返回成功但没有任何产物（无本地文件、无 data URL、无链接）"}
+    return {"verified": None, "enforced": False, "kind": "none", "paths": [],
+            "message": "该任务类型无媒体产物要求，未核验"}
+
+
 # ── 任务表 ────────────────────────────────────────────────────────────
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _JOBS_LOCK = threading.RLock()
 _TASKS: Dict[str, Dict[str, Any]] = {}   # job_id -> {fn, token, report}
-# 优先级队列（2026-12-13，X4）：元素是 (-priority, seq, job_id)。
+# 优先级队列（2026-12-13，§40.44 X4）：元素是 (-priority, seq, job_id)。
 # 用 seq 递增做稳定排序 ⇒ 同优先级仍是 FIFO，不会因为堆序让早提交的任务反而晚跑。
 _QUEUE: "queue.PriorityQueue[Any]" = queue.PriorityQueue()
 _SEQ = itertools.count()
-# 停机哨兵（优先级取最小 ⇒ 停机时先于排队任务被取出）
+#: 停机哨兵（优先级取最小 ⇒ 停机时先于排队任务被取出）
 _STOP: "tuple[int, int, str]" = (-10**9, -1, "")
-# 优先级取值范围（防手滑传 1e9 把队列搞乱）
+#: 优先级取值范围（防手滑传 1e9 把队列搞乱）
 _PRIO_MIN, _PRIO_MAX = -1000, 1000
 _WORKERS: List[threading.Thread] = []
 _WORKERS_LOCK = threading.RLock()
@@ -363,26 +468,27 @@ def cancel(job_id: str, reason: str = "用户取消") -> Dict[str, Any]:
 
 
 def queue_stats() -> Dict[str, Any]:
+    # 总数与分组必须来自同一批状态；不能解锁后再次遍历仍在增删的任务表。
     with _JOBS_LOCK:
-        running = sum(1 for j in _JOBS.values() if j.get("status") in (ST_RUNNING, ST_CANCELLING))
-        queued = sum(1 for j in _JOBS.values() if j.get("status") == ST_QUEUED)
+        stats = dict(_STATS)
         retained = len(_JOBS)
-    # 按类型分布（2026-12-13）：任务中心要能回答「视频在等几个、图片在跑几个」
-    kinds: Dict[str, Dict[str, int]] = {}
-    for j in _JOBS.values():
-        k = str(j.get("kind") or "")
-        slot = kinds.setdefault(k, {"queued": 0, "running": 0})
-        if j.get("status") == ST_QUEUED:
-            slot["queued"] += 1
-        elif j.get("status") in (ST_RUNNING, ST_CANCELLING):
-            slot["running"] += 1
+        kinds: Dict[str, Dict[str, int]] = {}
+        for job in _JOBS.values():
+            kind = str(job.get("kind") or "")
+            slot = kinds.setdefault(kind, {"queued": 0, "running": 0})
+            if job.get("status") == ST_QUEUED:
+                slot["queued"] += 1
+            elif job.get("status") in (ST_RUNNING, ST_CANCELLING):
+                slot["running"] += 1
+    with _WORKERS_LOCK:
+        workers = len(_WORKERS)
     return {
-        **dict(_STATS),
-        "running": running,
-        "queued": queued,
+        **stats,
+        "running": sum(slot["running"] for slot in kinds.values()),
+        "queued": sum(slot["queued"] for slot in kinds.values()),
         "retained": retained,
         "concurrency": _concurrency(),
-        "workers": len(_WORKERS),
+        "workers": workers,
         "kinds": kinds,
     }
 
@@ -457,9 +563,25 @@ def _run_job(job_id: str) -> None:
                             break
                         continue
                     break
+                # 产物真实性：模型说成功 ≠ 用户拿到了可用文件（见模块文档第 4 条）
+                verdict = assess_artifact(result, kind=str(job.get("kind") or ""))
+                artifact_failed = bool(verdict.get("enforced")) and verdict.get("verified") is False
                 with _JOBS_LOCK:
-                    job["result"] = result if isinstance(result, dict) else {"ok": True, "value": result}
-                    job["error"] = ""
+                    job["artifact"] = verdict
+                    if artifact_failed:
+                        # 失败不给结果，避免前端把坏产物当成成片渲染
+                        job["result"] = None
+                        job["error"] = str(verdict.get("message") or "产物未落地")
+                    else:
+                        job["result"] = result if isinstance(result, dict) else {"ok": True, "value": result}
+                        job["error"] = ""
+                if artifact_failed:
+                    if attempt < max_attempts:
+                        report.stage("retry_wait", f"产物未落地，重试等待（第 {attempt + 1}/{max_attempts} 次）")
+                        if _sleep_cancellable(backoff ** (attempt - 1), token):
+                            break
+                        continue
+                    break
                 final_status = ST_DONE
                 break
             except GenCancelled:

@@ -277,7 +277,7 @@ export type CanvasShellProps = {
   onExportSkill: () => void;
   onImportSkill: (file: File) => void;
   onSetPrimaryVideo: (nodeId: string, videoId: string) => void;
-  onBatchGenerate: () => void;
+  onBatchGenerate: (targetIds?: Set<string>) => void | Promise<void>;
   onAbortBatch: () => void;
   /** 「运行到此处」（刀 A4-3）：后端出计划(dry_run) → 确认 → 执行整图 */
   onRunToHere: () => void;
@@ -1673,6 +1673,7 @@ export default function CanvasShell(props: CanvasShellProps) {
                   />
                 );
               })() : null}
+              <MultiSelectToolbar onBatchGenerate={onBatchGenerate} />
             </ReactFlow>
             {isNovice ? <NoviceSequenceBar /> : null}{nodes.length === 0 ? (
               <CanvasEmptyState />
@@ -1842,9 +1843,6 @@ export default function CanvasShell(props: CanvasShellProps) {
                 }
               }}
             />
-            {selectedCount > 0 ? (
-              <MultiSelectToolbar onGenerate={onGenerate} />
-            ) : null}
             {selectedCount > 0 && selectedCount < 2 ? (
               <div className="sel-toolbar">
                 <span className="sel-toolbar-count">已选 {selectedCount}</span>

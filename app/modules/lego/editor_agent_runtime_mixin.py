@@ -18,15 +18,25 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QListWidget,
     QProgressBar, QMessageBox, QListWidgetItem,
 )
 
 logger = logging.getLogger("AI短剧编辑器.editor")
+
+
+class _PipelineEventRelay(QObject):
+    """把后台线程 EventBus 事件排队回 GUI 线程。"""
+    event_received = Signal(object)
+
+
+class _ManualEditRelay(QObject):
+    finished = Signal(object)
 
 
 class EditorAgentRuntimeMixin:
@@ -608,33 +618,57 @@ class EditorAgentRuntimeMixin:
         if not script:
             QMessageBox.information(self, "手动精剪", "暂无可用的剪辑脚本。")
             return
+        if getattr(self, "_manual_edit_running", False):
+            return
+        self._manual_edit_running = True
         btn = getattr(self, "_agent_manual_edit_btn", None)
         if btn is not None:
             btn.setEnabled(False)
+        self._append_agent_message("Agent", "▶ 开始手动精剪（应用转场/字幕/配乐）...")
+        relay = getattr(self, "_manual_edit_relay", None)
+        if relay is None:
+            relay = _ManualEditRelay(self)
+            relay.finished.connect(self._on_manual_edit_finished)
+            self._manual_edit_relay = relay
+
+        def _work():
+            try:
+                from app.core.capability_dispatcher import capability_dispatcher, CapabilityRequest
+                res = capability_dispatcher.invoke(CapabilityRequest(
+                    capability_id="pipeline.execute_editing",
+                    params={"editing_script": script, "session_id": ""},
+                    caller="agent_manual_edit",
+                ))
+                relay.finished.emit({
+                    "success": bool(res.success),
+                    "output": res.output or {},
+                    "error": str(res.error or ""),
+                })
+            except Exception as e:
+                logger.exception("[Agent] 手动精剪按钮异常")
+                relay.finished.emit({"success": False, "output": {}, "error": str(e)})
+
+        threading.Thread(target=_work, daemon=True, name="manual-edit").start()
+
+    def _on_manual_edit_finished(self, result: dict):
+        """手动精剪后台任务完成：主线程恢复按钮并展示结果。"""
+        self._manual_edit_running = False
+        btn = getattr(self, "_agent_manual_edit_btn", None)
+        if btn is not None:
+            btn.setEnabled(True)
         try:
-            self._append_agent_message("Agent", "▶ 开始手动精剪（应用转场/字幕/配乐）...")
-            from app.core.capability_dispatcher import capability_dispatcher, CapabilityRequest
-            res = capability_dispatcher.invoke(CapabilityRequest(
-                capability_id="pipeline.execute_editing",
-                params={"editing_script": script, "session_id": ""},
-                caller="agent_manual_edit",
-            ))
-            if res.success:
-                out = res.output or {}
+            if result.get("success"):
+                out = result.get("output") or {}
                 final = out.get("final_video_path", "")
                 if final and os.path.exists(final):
                     self._append_agent_message("Agent", f"✅ 手动精剪完成！成片：\n{final}")
                 else:
-                    msg = out.get("message", "已执行精剪")
-                    self._append_agent_message("Agent", f"✅ 精剪执行完成：{msg}")
+                    self._append_agent_message("Agent", f"✅ 精剪执行完成：{out.get('message', '已执行精剪')}")
             else:
-                self._append_agent_message("Agent", f"❌ 精剪执行失败：{res.error}")
+                self._append_agent_message("Agent", f"❌ 精剪执行失败：{result.get('error', '')}")
         except Exception as e:
-            logger.exception("[Agent] 手动精剪按钮异常")
+            logger.exception("[Agent] 手动精剪结果展示失败")
             self._append_agent_message("Agent", f"❌ 精剪执行异常: {e}")
-        finally:
-            if btn is not None:
-                btn.setEnabled(True)
 
     # 抽取自 editor_module.py L7903-7912
     def _on_edit_agent_chunk(self, chunk: str):
@@ -725,9 +759,17 @@ class EditorAgentRuntimeMixin:
 
     # 抽取自 editor_module.py L8173-8189
     def _on_pipeline_event(self, event):
-        """监听全链路相关事件，更新 Agent 面板状态。"""
+        """EventBus 回调：只把数据交给 Qt 信号，不直接操作控件。"""
+        data = event.data if hasattr(event, "data") else event
+        relay = getattr(self, "_pipeline_event_relay", None)
+        if relay is not None:
+            relay.event_received.emit(data)
+            return
+        self._dispatch_pipeline_event(data)
+
+    def _dispatch_pipeline_event(self, data):
+        """在 GUI 线程处理全链路相关事件。"""
         try:
-            data = event.data if hasattr(event, "data") else event
             if not isinstance(data, dict):
                 return
             subtype = data.get("subtype", "")

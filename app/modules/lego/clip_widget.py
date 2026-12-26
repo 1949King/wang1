@@ -29,6 +29,30 @@ from .timeline_subwidgets import (
 
 logger = logging.getLogger("AI短剧编辑器.timeline_widget")
 
+_RETIRED_MEDIA_WORKERS = set()
+
+
+def _retire_running_media_worker(worker):
+    """Keep a still-running QThread referenced until finished.
+
+    ``finished -> deleteLater`` only cleans up after finish; dropping the last
+    Python reference earlier destroys the C++ QThread object and Qt aborts the
+    process with "QThread: Destroyed while thread ... is still running".
+    """
+    if worker is None:
+        return
+    try:
+        if not worker.isRunning():
+            return
+        if not worker.objectName():
+            worker.setObjectName(type(worker).__name__)
+        worker.requestInterruption()
+        _RETIRED_MEDIA_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _RETIRED_MEDIA_WORKERS.discard(w))
+    except RuntimeError:
+        return
+
+
 class ClipWidget(QFrame):
     """ """
 
@@ -59,6 +83,7 @@ class ClipWidget(QFrame):
         self._is_selected = False
         self._is_resizing = False
         self._resize_direction = None
+        self._pending_seek_global = None
         self._drag_start_pos = None
         self._drag_offset = None
         self._resize_snapshot = None
@@ -79,6 +104,7 @@ class ClipWidget(QFrame):
         self._thumb_key = None  # (path, in, out, n, thumb_h)
         self._thumb_aspect = 0.0  # 0=未知，绘制/格宽用首帧比例
         self._thumb_gen_token = 0  # 丢弃过期 worker 结果
+        self._thumb_retry_pending = False  # 旧缩略图线程未结束时的延后重试
         self._waveform_peaks = None  # None=未就绪, []=失败, list=成功
         self._waveform_failed = False
         self._waveform_scheduled = False
@@ -102,6 +128,7 @@ class ClipWidget(QFrame):
 
         self.setFixedHeight(48)  # 与 TRACK_H 一致；最终以 position_clip_widget 为准
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.setMouseTracking(True)
 
         # 异步调度缩略图/波形：先让代理任务抢跑，再采胶片（长片避免与代理/预览抢解码）
         QTimer.singleShot(450, self._request_thumbnail_refresh)
@@ -378,7 +405,6 @@ class ClipWidget(QFrame):
             
             # ── 关键帧绘制 ──
             if not self._keyframes:
-                painter.end()
                 return
 
             # 选中时画一层底部高亮带（提示用户该 clip 有动画）
@@ -458,6 +484,9 @@ class ClipWidget(QFrame):
                 event.accept()
                 timeline._razor_cut_at_global(event.globalPosition().toPoint())
                 return
+            self._pending_seek_global = None
+            if timeline is not None:
+                timeline._preview_click_pending_global = None
             self._drag_start_pos = event.pos()
             self._drag_offset = self.pos()
             self._batch_drag_starts = None
@@ -477,6 +506,8 @@ class ClipWidget(QFrame):
             edge = max(8, min(18, self.width() // 8))
             if event.pos().x() < edge:
                 self._is_resizing = True
+                if timeline is not None:
+                    timeline.clear_preview_hover(emit_signal=True)
                 self._resize_direction = 'left'
                 self._resize_snapshot = {
                     "duration": float(self.clip_data.get("duration", 0) or 0),
@@ -487,6 +518,8 @@ class ClipWidget(QFrame):
                 }
             elif event.pos().x() > self.width() - edge:
                 self._is_resizing = True
+                if timeline is not None:
+                    timeline.clear_preview_hover(emit_signal=True)
                 self._resize_direction = 'right'
                 self._resize_snapshot = {
                     "duration": float(self.clip_data.get("duration", 0) or 0),
@@ -500,12 +533,20 @@ class ClipWidget(QFrame):
                 # 这样不打断用户的"先看 clip 再细看关键帧"的操作流
                 kf_hit = self._hit_test_keyframe(event.pos())
                 if kf_hit is not None:
+                    if timeline is not None:
+                        timeline.clear_preview_hover(emit_signal=True)
                     self.keyframe_clicked.emit(self.clip_data, kf_hit)
                     # 不进入选中/拖拽流程，但仍消费事件
                     super().mousePressEvent(event)
                     return
 
                 self._is_resizing = False
+                if timeline is not None and not (
+                    event.modifiers()
+                    & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                ):
+                    self._pending_seek_global = event.globalPosition().toPoint()
+                    timeline._preview_click_pending_global = self._pending_seek_global
                 # 选区由 TimelineWidget 根据修饰键决定，此处只发点击
                 self.clicked.emit(self.clip_data)
                 # 多选批量拖：若本片已在选区且选区>1，记录组内起点
@@ -542,6 +583,8 @@ class ClipWidget(QFrame):
             return
         # 补短 P1#8：未在拖拽/调整大小时，命中关键帧点 -> 显示 tooltip
         if not self._is_resizing and not (self._drag_start_pos and self._drag_offset):
+            if timeline is not None and hasattr(timeline, "update_preview_hover"):
+                timeline.update_preview_hover(event.globalPosition().toPoint())
             kf_hit = self._hit_test_keyframe(event.pos())
             if kf_hit is not None:
                 tip = self._format_keyframe_tooltip(kf_hit)
@@ -563,6 +606,9 @@ class ClipWidget(QFrame):
             self._did_edit_drag = True
             timeline = self._find_timeline_widget()
             if timeline is not None:
+                self._pending_seek_global = None
+                timeline._preview_click_pending_global = None
+                timeline.clear_preview_hover(emit_signal=True)
                 timeline.set_clip_interaction_active(True)
                 timeline.register_active_drag_clip(self)
                 try:
@@ -624,6 +670,9 @@ class ClipWidget(QFrame):
             self._did_edit_drag = True
             timeline = self._find_timeline_widget()
             if timeline is not None:
+                self._pending_seek_global = None
+                timeline._preview_click_pending_global = None
+                timeline.clear_preview_hover(emit_signal=True)
                 timeline.set_clip_interaction_active(True)
                 timeline.register_active_drag_clip(self)
                 try:
@@ -702,6 +751,14 @@ class ClipWidget(QFrame):
                 self.move(max(0, new_pos.x()), 0)
 
     def mouseReleaseEvent(self, event):
+        pending_seek = getattr(self, "_pending_seek_global", None)
+        was_dragged = bool(getattr(self, "_did_edit_drag", False))
+        self._pending_seek_global = None
+        release_timeline = self._find_timeline_widget()
+        if release_timeline is not None:
+            release_timeline._preview_click_pending_global = None
+            if pending_seek is not None and not was_dragged:
+                release_timeline.seek_to_global_pos(pending_seek)
         # 松手时按最终宽度规范化 in/out，保证导出与预览一致
         if self._did_edit_drag:
             try:
@@ -860,6 +917,9 @@ class ClipWidget(QFrame):
         ) is None:
             return False
         timeline = self._find_timeline_widget()
+        self._pending_seek_global = None
+        if timeline is not None:
+            timeline._preview_click_pending_global = None
         before = getattr(self, "_edit_before", None)
         batch_starts = getattr(self, "_batch_drag_starts", None)
         tracks0 = getattr(self, "_batch_drag_tracks0", None) or {}
@@ -920,6 +980,13 @@ class ClipWidget(QFrame):
         self._batch_drag_tracks0 = None
         self.update()
         return True
+
+    def leaveEvent(self, event):
+        if not self._is_resizing and not getattr(self, "_did_edit_drag", False):
+            timeline = self._find_timeline_widget()
+            if timeline is not None:
+                timeline.clear_preview_hover()
+        super().leaveEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -1076,11 +1143,26 @@ class ClipWidget(QFrame):
         old = getattr(self, "_thumbnail_worker", None)
         if old is not None:
             try:
+                old_running = bool(old.isRunning())
+            except RuntimeError:
+                old_running = False
+                old = None
+            if old is not None and old_running:
+                # 不丢弃运行中的 QThread：请求它尽快结束，等 finished 后再采最新 key。
+                # 此前 quit() 后立刻置 None，旧线程被 GC 时 Qt 会直接终止进程。
+                self._thumb_gen_token = int(getattr(self, "_thumb_gen_token", 0) or 0) + 1
+                self._thumb_retry_pending = True
+                try:
+                    old.requestInterruption()
+                except RuntimeError:
+                    self._thumbnail_worker = None
+                return
+            try:
                 old.thumbnails_ready.disconnect(self._on_thumbnails_ready)
             except Exception:
                 pass
             try:
-                if old.isRunning():
+                if old is not None and old.isRunning():
                     old.requestInterruption()
                     old.quit()
             except Exception as e:
@@ -1120,6 +1202,7 @@ class ClipWidget(QFrame):
         _media_worker_gate.cancel_owner(self)
 
         worker = FilmstripWorker(clip_path, timestamps, thumb_h)
+        worker.setObjectName("FilmstripWorker")
         self._thumbnail_worker = worker
         worker.thumbnails_ready.connect(
             lambda thumbs, aspect, t=token, k=pending_key: self._on_thumbnails_ready(
@@ -1128,7 +1211,20 @@ class ClipWidget(QFrame):
         )
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(_media_worker_gate.release)
+        worker.finished.connect(self._on_thumbnail_worker_finished)
         _media_worker_gate.request(self, worker.start)
+
+    def _on_thumbnail_worker_finished(self):
+        """当前缩略图线程自然结束：清引用；若有排队 key 则重新采集一次。"""
+        try:
+            sender = self.sender()
+        except RuntimeError:
+            return
+        if sender is not None and sender is getattr(self, "_thumbnail_worker", None):
+            self._thumbnail_worker = None
+            if getattr(self, "_thumb_retry_pending", False):
+                self._thumb_retry_pending = False
+                QTimer.singleShot(0, self._request_thumbnail_refresh)
 
     def _on_thumbnails_ready(self, thumbnails, aspect=0.0, token=None, key=None):
         """胶片条生成完成；丢弃过期 token。"""
@@ -1205,6 +1301,7 @@ class ClipWidget(QFrame):
           2. gate 取消失败 → worker 泄漏，轨道反复折叠/展开后线程越滚越多。
         两者都是"静默即难查"的类型，宁可日志吵也不要瞎。
         """
+        self._thumb_retry_pending = False
         try:
             if getattr(self, "_thumb_debounce", None) is not None:
                 self._thumb_debounce.stop()
@@ -1234,6 +1331,13 @@ class ClipWidget(QFrame):
                 pass
             except Exception as e:
                 logger.debug("停媒体 worker 失败: %s", e, exc_info=True)
+            try:
+                still_running = bool(w.isRunning())
+            except RuntimeError:
+                still_running = False
+            if still_running:
+                # 等待超时也不能丢引用；仍运行则交给全局退休表持有到 finished。
+                _retire_running_media_worker(w)
             setattr(self, attr, None)
         self._waveform_scheduled = False
         self._scaled_thumb_cache = {}
@@ -1312,6 +1416,7 @@ class ClipWidget(QFrame):
     
     def _cleanup_workers(self):
         """清理所有工作线程 - 在widget销毁前调用"""
+        self._thumb_retry_pending = False
         try:
             _media_worker_gate.cancel_owner(self)
         except Exception:
@@ -1325,6 +1430,12 @@ class ClipWidget(QFrame):
                     self._thumbnail_worker.wait(2000)
             except RuntimeError as e:
                 logger.debug("停止缩略图工作线程失败: %s", e)
+            try:
+                still_running = bool(self._thumbnail_worker.isRunning())
+            except RuntimeError:
+                still_running = False
+            if still_running:
+                _retire_running_media_worker(self._thumbnail_worker)
             self._thumbnail_worker = None
         if hasattr(self, '_waveform_worker') and self._waveform_worker is not None:
             try:
@@ -1335,6 +1446,12 @@ class ClipWidget(QFrame):
                     self._waveform_worker.wait(2000)
             except RuntimeError as e:
                 logger.debug("停止波形工作线程失败: %s", e)
+            try:
+                still_running = bool(self._waveform_worker.isRunning())
+            except RuntimeError:
+                still_running = False
+            if still_running:
+                _retire_running_media_worker(self._waveform_worker)
             self._waveform_worker = None
     
     def closeEvent(self, event):

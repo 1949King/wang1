@@ -112,3 +112,21 @@ def test_load_canvas_falls_back_to_system_browser(monkeypatch) -> None:
     s._pending_canvas_url = ""
     C.CharacterManagementModule._load_canvas(s, "http://127.0.0.1:3011/?token=t")
     assert opened and opened[0].startswith("http://127.0.0.1:3011")
+
+
+def test_load_canvas_dispatches_without_sync_http_probe(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import urllib.request
+
+    probe = Mock(side_effect=AssertionError("GUI 线程不应同步访问 HTTP"))
+    monkeypatch.setattr(urllib.request, "urlopen", probe)
+    view = Mock()
+    host = SimpleNamespace(_web=view, _ensure_web_view=lambda: True)
+    url = "http://127.0.0.1:3011/?token=test"
+    C.CharacterManagementModule._load_canvas(host, url)
+
+    probe.assert_not_called()
+    view.load.assert_called_once()
+    assert view.load.call_args.args[0].toString() == url
+    assert host._pending_canvas_url == url

@@ -31,7 +31,9 @@ fail=0
 
 # 解释器回退：本机 ruff 装在 C:/Python314；CI（ubuntu/windows runner）没有这个路径，
 # 回落 `python -m ruff`（需 pip install ruff）。找不到就让 ① 自己报错，不静默跳过。
-if [ -x "C:/Python314/python.exe" ]; then
+if [ -n "${SHIGUANG_RUFF:-}" ]; then
+    RUFF="$SHIGUANG_RUFF"
+elif [ -x "C:/Python314/python.exe" ]; then
     RUFF="C:/Python314/python.exe -m ruff"
 elif command -v ruff >/dev/null 2>&1; then
     RUFF="ruff"

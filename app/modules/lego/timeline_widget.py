@@ -78,6 +78,8 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
     clip_trim_committed = Signal(object)  # 松手后规范化的 clip_data
     razor_cut_at = Signal(float)  # 刀片工具：在时间线绝对时间切开
     razor_mode_changed = Signal(bool)
+    preview_hovered = Signal(float)  # 预览轴悬停：临时请求该时间线时间的预览帧
+    preview_hidden = Signal()  # 预览轴离开：恢复正常播放头预览
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -110,6 +112,15 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         self._razor_mode = False
         self._razor_hover_t = None
         self._razor_guide = RazorGuideController(self)
+        self._preview_hover_t = None
+        self._preview_guide = SnapGuideController(
+            self,
+            object_name="previewAxisLine",
+            css="background-color: rgba(255, 204, 0, 230);",
+            width=2,
+        )
+        # 片段左键按下时记录：释放且未发生拖动则提交定位
+        self._preview_click_pending_global = None
         self._init_selection_state()
         # 框选
         self._marquee_origin = None  # QPoint in viewport
@@ -287,7 +298,7 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         
         # === 顶部：时间标尺 ===
         self._time_ruler = TimeRuler(self)
-        self._time_ruler.clicked.connect(self.set_playhead_position)
+        self._time_ruler.clicked.connect(self._on_time_ruler_clicked)
         layout.addWidget(self._time_ruler)
 
         # === 标记层（高光区域 + 线性补帧节点） ===
@@ -474,6 +485,7 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         # ---- 片段区域 ----
         clip_container = QWidget()
         clip_container.setStyleSheet("background:#111;")
+        clip_container.setMouseTracking(True)
         clip_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         clip_container.customContextMenuRequested.connect(
             lambda pos: self._show_track_menu(track_widget)
@@ -512,8 +524,9 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         track_widget.mouseReleaseEvent = lambda e: self._drag_release(track, e)
         
         clip_container.mousePressEvent = lambda e, tr=track: self._marquee_press(tr, e)
-        clip_container.mouseMoveEvent = lambda e, tr=track: self._marquee_move(tr, e)
+        clip_container.mouseMoveEvent = lambda e, tr=track: self._on_clip_container_mouse_move(tr, e)
         clip_container.mouseReleaseEvent = lambda e, tr=track: self._marquee_release(tr, e)
+        clip_container.leaveEvent = lambda e, tr=track: self._on_clip_container_leave(tr, e)
         
         self._tracks.append(track)
         return track
@@ -1077,6 +1090,8 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         self._razor_mode = on
         if prev != on:
             self._clear_marquee_state()
+        if on:
+            self.clear_preview_hover()
         if not on:
             self._razor_hover_t = None
             try:
@@ -1147,6 +1162,63 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
             self._razor_guide.set_guide(t)
         except Exception as e:
             logger.debug("刀片悬停线失败: %s", e)
+
+    def update_preview_hover(self, global_pos):
+        """鼠标在轨道/片段上移动：只显示黄色预览轴并发预览请求，不改正式播放头。"""
+        if self.is_razor_mode() or getattr(self, "_clip_interaction_active", False):
+            return
+        try:
+            t = float(self.time_at_global_pos(global_pos))
+        except Exception:
+            return
+        t = max(0.0, t)
+        if self._preview_hover_t is not None and abs(t - self._preview_hover_t) < 1e-6:
+            return
+        self._preview_hover_t = t
+        try:
+            self._preview_guide.set_guide(t)
+        except Exception as e:
+            logger.debug("预览轴显示失败: %s", e)
+        self.preview_hovered.emit(float(t))
+
+    def clear_preview_hover(self, emit_signal: bool = True):
+        """隐藏预览轴；正式点击定位时可不发 preview_hidden，避免旧播放头闪一下。"""
+        had = self._preview_hover_t is not None
+        self._preview_hover_t = None
+        try:
+            self._preview_guide.set_guide(None)
+        except Exception as e:
+            logger.debug("预览轴隐藏失败: %s", e)
+        if had and emit_signal:
+            self.preview_hidden.emit()
+
+    def seek_to_global_pos(self, global_pos):
+        """片段单击：把正式播放头落到指针时间线位置，由 editor 刷新对应帧。"""
+        t = self.time_at_global_pos(global_pos)
+        had_hover = self._preview_hover_t is not None
+        self.clear_preview_hover(emit_signal=False)
+        self._preview_click_pending_global = None
+        self.set_playhead_position(t)
+        if had_hover:
+            # 等正式 playhead_moved 已发出后再结束悬停态：editor 恢复画质但不回放旧帧
+            self.preview_hidden.emit()
+        return t
+
+    def _on_time_ruler_clicked(self, position: float):
+        """点击标尺定位时结束悬停预览，再落到正式播放头。"""
+        had_hover = self._preview_hover_t is not None
+        self.clear_preview_hover(emit_signal=False)
+        self.set_playhead_position(position)
+        if had_hover:
+            self.preview_hidden.emit()
+
+    def _on_clip_container_mouse_move(self, track, event):
+        if not self.is_razor_mode():
+            self.update_preview_hover(event.globalPosition().toPoint())
+        self._marquee_move(track, event)
+
+    def _on_clip_container_leave(self, track, event):
+        self.clear_preview_hover()
 
     def _razor_cut_at_global(self, global_pos) -> bool:
         """刀片点击：发信号给 Editor；返回是否已处理。"""
@@ -1377,8 +1449,8 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         except Exception:
             pass
 
-    def set_playhead_position(self, position, follow: bool = True):
-        """设置播放头；默认跟镜滚动。"""
+    def set_playhead_position(self, position, follow: bool = True, *, emit_moved: bool = True):
+        """同步播放头显示，可选择不回发定位请求。"""
         pos = max(0.0, float(position))
         try:
             pos = _quantize_time(pos, self.frame_duration())
@@ -1388,11 +1460,12 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
         self._time_ruler.set_playhead(pos)
         playhead_x = self.playhead_x_for_time(pos)
         self._track_playhead.move(playhead_x, 0)
-        self._track_playhead.setFixedHeight(self._track_viewport.height())
-        self._track_playhead.setStyleSheet("background-color: #ff4757; width: 2px;")
+        if self._track_playhead.height() != self._track_viewport.height():
+            self._track_playhead.setFixedHeight(self._track_viewport.height())
         if follow and not getattr(self, "_is_playing", False):
             self.ensure_playhead_visible()
-        self.playhead_moved.emit(pos)
+        if emit_moved:
+            self.playhead_moved.emit(pos)
     
     def play(self):
         """ """
@@ -1452,4 +1525,3 @@ class TimelineWidget(TimelineSelectionMixin, QWidget):
             self.files_dropped.emit(file_paths)
 
         event.acceptProposedAction()
-

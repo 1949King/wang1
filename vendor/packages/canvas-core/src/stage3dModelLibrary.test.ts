@@ -11,6 +11,7 @@ import {
   normalizeModelPlacements,
   applyModelPlacements,
   buildModelActor,
+  convertActorToLibraryModel,
   requestStage3dModelScene,
   setStage3dModelHandler,
   _resetStage3dModelChannelForTest,
@@ -175,6 +176,60 @@ describe("3D 模型库 · AI 场景规格", () => {
   });
 });
 
+describe("3D 模型库 · 换资产（A4）", () => {
+  it("角色 → 模型：保留摆放，清掉 pose/variant/hairStyle/route，dims 只在基础矩形保留", () => {
+    const actor: StageActor = {
+      id: "a1",
+      name: "主角",
+      kind: "actor",
+      assetId: "character:hero",
+      color: "#ffffff",
+      position: [1.5, 0, -2],
+      rotationY: 0.75,
+      scale: 1.2,
+      variant: "female_std",
+      hairStyle: "long",
+      pose: { head: 10 } as unknown as NonNullable<StageActor["pose"]>,
+      route: { points: [[0, 0, 0]], shape: "polyline", speed: "soft", playing: true },
+      dims: [3, 2, 0.2],
+    };
+    const next = convertActorToLibraryModel(actor, "wall")!;
+    expect(next).toMatchObject({
+      id: "a1", name: "主角", kind: "model", modelId: "wall", assetId: "model:wall",
+      position: [1.5, 0, -2], rotationY: 0.75, scale: 1.2,
+    });
+    expect(next.pose).toBeUndefined();
+    expect(next.variant).toBeUndefined();
+    expect(next.hairStyle).toBeUndefined();
+    expect(next.route).toBeUndefined();
+    expect(next.dims).toBeUndefined(); // wall 不是基础矩形
+    expect(convertActorToLibraryModel(actor, "panel")!.dims).toEqual([3, 2, 0.2]);
+  });
+
+  it("旧几何（chair）→ 模型：同样保留摆放；未知 modelId 返回 null 不改原实体", () => {
+    const prop: StageActor = {
+      id: "p1", name: "椅子", kind: "chair", color: "#9b7653",
+      position: [-2, 0, 0], rotationY: 1, scale: 0.8,
+    };
+    const next = convertActorToLibraryModel(prop, "table")!;
+    expect(next.kind).toBe("model");
+    expect(next.modelId).toBe("table");
+    expect(next.position).toEqual([-2, 0, 0]);
+    expect(next.rotationY).toBe(1);
+    expect(next.scale).toBe(0.8);
+    expect(convertActorToLibraryModel(prop, "not_a_model")).toBeNull();
+  });
+
+  it("模型 ↔ 模型：基础矩形之间保留自定义尺寸，换到非矩形则清除", () => {
+    const model: StageActor = {
+      id: "m1", name: "大板", kind: "model", modelId: "panel", color: "#d7dde6",
+      position: [3, 0, 0], rotationY: 0, scale: 1, dims: [3, 2, 0.2],
+    };
+    expect(convertActorToLibraryModel(model, "cube")!.dims).toEqual([3, 2, 0.2]);
+    expect(convertActorToLibraryModel(model, "tree")!.dims).toBeUndefined();
+  });
+});
+
 describe("3D 模型库 · AI 通道", () => {
   beforeEach(() => _resetStage3dModelChannelForTest());
 
@@ -225,6 +280,9 @@ describe("3D 模型库 · AI 通道", () => {
     expect(rawStage3d).toContain("makeProp(a.kind, a.color, a.modelId, a.dims)");
     expect(rawStage3d).toContain("Stage3dModelLibraryPanel onAdd={addLibraryModel}");
     expect(rawStage3d).toContain("onSwap={swapLibraryModel}");
+    expect(rawStage3d).toContain("selectedModel={selected ?? null}");
+    expect(rawStage3d).toContain("convertActorToLibraryModel(a, modelId)");
+    expect(rawStage3d).not.toContain('a.kind !== "model" || !spec');
     expect(rawStage3d).toContain("useStage3dModelLibrary({ setActors, setSelectedId, onStatus, pushUndo })");
     // 冻结文件行数守卫：改动后仍在基线 +30 以内
     expect(rawStage3d.split("\n").length).toBeLessThanOrEqual(4654);
