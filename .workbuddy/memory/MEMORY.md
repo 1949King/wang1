@@ -277,3 +277,11 @@
 - 🔴 `.venv312` 现在可直接运行：`D:\拾光剪影\.venv312\Scripts\python.exe` = Python 3.12.10，PySide6 6.10.2、torch 2.6.0+cu124（CUDA 可用）、pytest 9.1.1。基础解释器放回 `C:\Users\Administrator\AppData\Local\Programs\Python\Python312`；**没有改 `pyvenv.cfg`、没有重建 venv、没有重装 site-packages**。该目录是工作区外的用户目录，换机/清理后需恢复（可重新用 uv standalone 3.12.10 复制到同路径）。
 - 官方 python.org 安装器在本机静默安装会 0x80070005；uv 0.14.0 的 `uv python install 3.12.10 --install-dir .workbuddy\tmp\uv-python --no-bin --no-registry` 可成功（UV_CACHE_DIR 放工作区）。`.workbuddy\tmp` 留存 installer/uv/standalone。
 - 正式回归请用 `.venv312\Scripts\python.exe -m pytest`（标准 12 文件回归 114 passed in 3.06s）；`.workbuddy\tmp\py314-pytest` 的 3.14 应急副本不要再当正式环境。bundled ffmpeg 8.0.1 在非交互 stdin 管道下配合 filter 链可能挂起，单条命令加 `-nostdin` 或使用系统 ffmpeg 9.0 可避免（环境差异，非本轮代码）。
+
+## 二十六、意图胶囊：已有什么、缺什么（2026-12-28）
+
+- 🔴 **胶囊目录是「呈现映射」，不是执行契约**：`intentCapsuleCatalog.ts` 12 条只有 id/title/stage/nodeKinds/capabilities/三层文案，**没有 inputs/outputs/版本**；`types.ts` 明写「不修改任何既有 kind / 字段」。想加执行能力就新建 manifest（`intentCapsuleManifest`），**不要往 catalog 里塞默认值/引擎/校验**，否则改一个参数就触发守卫与冻结区。
+- 🔴 **选路只有一个出口**：`execution_decider.decide_execution`（`reasons` 必非空 + 主/备降级 `is_fallback`）+ 能力→本地后端 `local_generation_registry` + 云端 `_resolve_aigc_channel`。**禁止**另造 engine registry / engine_bindings 执行表——那就是第二条链路。
+- 🔴 **缓存有假命中缺陷（未修）**：`canvas_node_cache.node_fingerprint = sha1(kind|归一参数|上游指纹)`，**不含引擎/模型/胶囊版本** ⇒ 同参数切引擎或换模型仍命中旧产物。修法=缓存条目存 `{engine,model,capsule_version}`，命中后与 `decide_execution` 结果复核不一致按 miss，**不要改指纹算法**。
+- 🔴 **引擎状态只认证据**：Tela 全仓 0 命中；ComfyUI/SGLang/vLLM 已记录不引入（GPL；双 5090 需 ~384GiB 主机内存）。任何绑定表只许写 `verified/community/theoretical/unknown` 四态，`verified` 必须带机器+日期+日志 ref；`supported/partial` 是旧词，禁写。
+- 规格稿：[`docs/design/意图胶囊执行规格.md`](../../docs/design/意图胶囊执行规格.md)；对账与冲突登记见 `docs/现行技术文档.md` §40.89。
