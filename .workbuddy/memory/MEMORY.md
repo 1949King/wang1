@@ -286,4 +286,9 @@
 - 🔴 **产物与句柄分层**：跨胶囊/跨任务只传 Artifact 引用（checksum、来源、revision、不可变）；`latent/condition` 只作引擎会话内句柄，不跨引擎/进程/任务缓存；跨边界由调度器自动插入 decode/物化步骤。ExecutionPlan 必须可序列化、可 dry-run、可 diff；任务执行状态与 `freshness(stale)` 分开。
 - 🔴 **缓存假命中缺陷（未修）**：`canvas_node_cache.node_fingerprint = sha1(kind|归一参数|上游指纹)`，不含引擎/模型/胶囊版本 ⇒ 同参数切引擎仍可能命中旧产物。协议要求 Artifact 缓存键含引擎/模型 revision/版本/输入 checksum；拿不到 model_revision 时宁可关闭跨任务复用，不可删键照常命中。现有节点缓存修复可采用命中后复核。
 - **外部引擎决策未自动解除**：Tela 全仓 0 命中；ComfyUI/SGLang/vLLM 仍有 2026-10-03 不引入路线与许可/内存约束。目标契约保留 ≠ 默认可执行 ≠ 授权写 Adapter；代码接入前须用户单独拍板并补真实验证。
-- 规格稿：[`docs/design/意图胶囊执行规格.md`](../../docs/design/意图胶囊执行规格.md)（当前 v0.2）；历史对账见 `docs/现行技术文档.md` §40.89，v0.2 变更见 §40.90。
+- 🔴 **核心固定包厢（用户 2026-12-28 拍板，勿随 Agent 改）**：两排六槽——①导演卡在左外框纵跨两排；上排编号固定 `1→2→3→4→6`（②资产、③剧情分镜、④镜头制作、⑥成片）；下排只有 `5` 声音总卡横贯并汇入⑥。①外框跨两排、⑤外框横跨一排，但真实单节点仍守 240×200 与既有 `kind`；外框不占执行拓扑。编号是身份不是执行顺序。
+- 🔴 **通用导演逻辑 = 四步拆解法，不是固定五段两镜**：讲明白（复述+scope）→按变化切开（Beat `A→B`，N 不固定）→转译成画面/声音（代表画面+M镜头；心理/背景选表演/闪回/旁白/合并并标 `source_explicit/source_inferred/ai_adaptation`）→脑内回放局部修正。非线性用 `relations`+`presentation_order`，与执行依赖分开；长篇按 `work/phase/scene/beat/shot` 递归。
+- 🔴 **导演 Agent 权责切分**：后续 Agent 只产出 `DirectorPlan` 或局部 patch（N/M、剧情、镜头、声音细节由它决定），**不输出像素坐标、不改六槽、不新造 kind、不自行宣布用户已确认**。本地确定性编译器按 `director_two_row_v1` + `plan_item_map` 映射真实节点；`user_locks/human_overrides` 优先，重拆只影响相关下游。`node.data` 仍是节点参数真源，计划只是叙事意图真源并靠 override 回写防漂移。
+- 🔴 **现有蓝图与增量编译的三个坑（已核实代码）**：后端 `app/core/canvas_blueprint.py` 有 `MAX_NODES=24/MAX_EDGES=48` 与 `CANONICAL_PATHS` 自动补全；前端 `applyBlueprint.ts` 当前对每个蓝图节点都 `addNode`，**只能整批新建，不能反复套全图做增量重拆**（会复制节点）；`layoutBlueprint` 的拓扑层坐标不得覆盖六槽固定包厢。新导演编译器：复用 kind/端口校验但不被 `CANONICAL_PATHS` 改写 N/M；按 `plan_item_map` 原位 upsert 并走一个撤销事务；超 24/48 分批落图且不得静默丢剧情。旧 `applyBlueprint` 快捷模板保留不动。
+- **声音轨⑤并行贯穿**：音色来自②、台词来自③、时长对齐来自④、风格来自①；普通镜头生成不等全轨配音，台词变化只重配受影响句，时长变化只重对齐/混音。普通视频 ④↔⑤ 不得编成双向阻塞依赖。
+- 规格稿：[`docs/design/意图胶囊执行规格.md`](../../docs/design/意图胶囊执行规格.md)（当前 **v0.3**）；历史对账见 `docs/现行技术文档.md` §40.89，v0.2 见 §40.90，v0.3 核心定版见 §40.91。Agent 与包厢编译器目前仍是 `[待建]`。
