@@ -278,10 +278,12 @@
 - 官方 python.org 安装器在本机静默安装会 0x80070005；uv 0.14.0 的 `uv python install 3.12.10 --install-dir .workbuddy\tmp\uv-python --no-bin --no-registry` 可成功（UV_CACHE_DIR 放工作区）。`.workbuddy\tmp` 留存 installer/uv/standalone。
 - 正式回归请用 `.venv312\Scripts\python.exe -m pytest`（标准 12 文件回归 114 passed in 3.06s）；`.workbuddy\tmp\py314-pytest` 的 3.14 应急副本不要再当正式环境。bundled ffmpeg 8.0.1 在非交互 stdin 管道下配合 filter 链可能挂起，单条命令加 `-nostdin` 或使用系统 ffmpeg 9.0 可避免（环境差异，非本轮代码）。
 
-## 二十六、意图胶囊：已有什么、缺什么（2026-12-28）
+## 二十六、意图胶囊：产品方向与架构边界（2026-12-28，v0.2 口径）
 
-- 🔴 **胶囊目录是「呈现映射」，不是执行契约**：`intentCapsuleCatalog.ts` 12 条只有 id/title/stage/nodeKinds/capabilities/三层文案，**没有 inputs/outputs/版本**；`types.ts` 明写「不修改任何既有 kind / 字段」。想加执行能力就新建 manifest（`intentCapsuleManifest`），**不要往 catalog 里塞默认值/引擎/校验**，否则改一个参数就触发守卫与冻结区。
-- 🔴 **选路只有一个出口**：`execution_decider.decide_execution`（`reasons` 必非空 + 主/备降级 `is_fallback`）+ 能力→本地后端 `local_generation_registry` + 云端 `_resolve_aigc_channel`。**禁止**另造 engine registry / engine_bindings 执行表——那就是第二条链路。
-- 🔴 **缓存有假命中缺陷（未修）**：`canvas_node_cache.node_fingerprint = sha1(kind|归一参数|上游指纹)`，**不含引擎/模型/胶囊版本** ⇒ 同参数切引擎或换模型仍命中旧产物。修法=缓存条目存 `{engine,model,capsule_version}`，命中后与 `decide_execution` 结果复核不一致按 miss，**不要改指纹算法**。
-- 🔴 **引擎状态只认证据**：Tela 全仓 0 命中；ComfyUI/SGLang/vLLM 已记录不引入（GPL；双 5090 需 ~384GiB 主机内存）。任何绑定表只许写 `verified/community/theoretical/unknown` 四态，`verified` 必须带机器+日期+日志 ref；`supported/partial` 是旧词，禁写。
-- 规格稿：[`docs/design/意图胶囊执行规格.md`](../../docs/design/意图胶囊执行规格.md)；对账与冲突登记见 `docs/现行技术文档.md` §40.89。
+- 🔴 **用户产品方向（最高优先）**：以用户 16 节《意图胶囊系统概念设计》为主干，保留原「意图胶囊卡片 / 表面-语义-实现三层 / 节点与胶囊共用 node.data」；从 ComfyUI **借执行逻辑**（ExecutionPlan、类型端口、子图展开、局部缓存、队列），**不借使用逻辑**（主画布不铺算子、不让用户先连线）。v0.1「以补现有缺口为主、删三级契约」的口径已被用户否定。
+- 🔴 **卡面目录 ≠ 能力注册表**：`intentCapsuleCatalog.ts` 12 条是卡片呈现目录（catalog_id），不要往里塞引擎/默认值/校验；胶囊契约用独立 Manifest（`capsule_id` 如 `video.generate.shot`），由 `presentation_map` 关联 catalog/kind，**不要求一对一或 id 相等**。Manifest 规范真源建议为后端可读的 JSON（JSON Schema），TS 目录只管 UI。
+- 🔴 **engine_bindings 是契约声明，实际选路仍走唯一出口**：概念里的引擎绑定、四态验证、外部 Adapter 全部保留；但执行决策须经过 `execution_decider.decide_execution`（`reasons` 必非空 + 主/备降级），适配器不得另开绕过预算/渠道/台账的生成链。`engine_bindings.status` 表功能支持（supported/partial），`verification` 表证据等级（verified/community/theoretical/unknown），`adapter_state` 表适配器是否可用；verified 必须有真实 evidence。
+- 🔴 **产物与句柄分层**：跨胶囊/跨任务只传 Artifact 引用（checksum、来源、revision、不可变）；`latent/condition` 只作引擎会话内句柄，不跨引擎/进程/任务缓存；跨边界由调度器自动插入 decode/物化步骤。ExecutionPlan 必须可序列化、可 dry-run、可 diff；任务执行状态与 `freshness(stale)` 分开。
+- 🔴 **缓存假命中缺陷（未修）**：`canvas_node_cache.node_fingerprint = sha1(kind|归一参数|上游指纹)`，不含引擎/模型/胶囊版本 ⇒ 同参数切引擎仍可能命中旧产物。协议要求 Artifact 缓存键含引擎/模型 revision/版本/输入 checksum；拿不到 model_revision 时宁可关闭跨任务复用，不可删键照常命中。现有节点缓存修复可采用命中后复核。
+- **外部引擎决策未自动解除**：Tela 全仓 0 命中；ComfyUI/SGLang/vLLM 仍有 2026-10-03 不引入路线与许可/内存约束。目标契约保留 ≠ 默认可执行 ≠ 授权写 Adapter；代码接入前须用户单独拍板并补真实验证。
+- 规格稿：[`docs/design/意图胶囊执行规格.md`](../../docs/design/意图胶囊执行规格.md)（当前 v0.2）；历史对账见 `docs/现行技术文档.md` §40.89，v0.2 变更见 §40.90。
