@@ -617,10 +617,15 @@ def _resolve_plugin_path(rel: str) -> str:
 
     __file__ = app/modules/lego/plugin_store.py → 上三级为 app/。
     rel 形如 app/plugins/xxx 或 plugins/xxx。
+    已是绝对路径时原样返回：init_official_items 会把绝对值写回
+    item.local_path，若再被 lstrip("./") 砍掉前导 / 会误判为文件不存在。
     """
     app_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     project_root = os.path.dirname(app_dir)
-    rel = (rel or "").replace("\\", "/").lstrip("./")
+    raw = (rel or "").replace("\\", "/")
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    rel = raw.lstrip("./")
     if rel.startswith("app/"):
         return os.path.normpath(os.path.join(project_root, rel))
     return os.path.normpath(os.path.join(app_dir, rel))
@@ -638,7 +643,14 @@ def init_official_items(store):
         abs_path = _resolve_plugin_path(item.local_path) if item.local_path else ""
         exists = bool(abs_path and os.path.exists(abs_path))
         if not exists:
-            logger.warning("商店目录跳过（文件不存在）: %s -> %s", item.id, item.local_path)
+            # 2026-12-30 解冻 plugin-store-catalog：本地文件缺失时必须同步清掉
+            # items.json / installed.json 里的同名残留。StoreItem.to_dict 不持久化
+            # local_path，重载后残留条目是「is_installed=True + local_path=''」，
+            # 既不在此处覆盖、又被下面 official_ids 白名单免疫，于是永远以已安装
+            # 呈现，点卸载"成功"却无文件可删。
+            logger.warning("商店目录移除（文件不存在）: %s -> %s", item.id, item.local_path)
+            store._items.pop(item.id, None)
+            store._installed_items.pop(item.id, None)
             continue
         item.is_installed = True
         item.local_path = abs_path

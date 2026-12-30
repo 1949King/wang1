@@ -272,6 +272,8 @@
 - **预览轴/逐帧定位（§40.85）**：时间线暂停时鼠标 hover 只发 `preview_hovered`，由 Editor 用 `preview_only=True` 临时渲染并恢复正式状态；单击片段/音频轨在 release 且 `_did_edit_drag=False` 时调用 `seek_to_global_pos`，拖动/trim/刀片/关键帧优先，Ctrl/Shift 不 seek。注意 `_start_timeline_playback/_play_pause` 是冻结符号，勿再加清理钩子；预览轴与正式播放头必须分离。
 - **显式导入自动画幅（§40.86-87）**：`SequenceFormat.default()` 是 9:16；`_import_video_file`、`_on_files_dropped` 显式导入必须调用 `_adapt_sequence_format_to_video(..., force=True)`，无论工程是否已有旧片段，都按本次视频真实显示宽高（含旋转元数据）生成任意比例画幅并刷新导出下拉/徽标。`_add_clip_to_timeline` 默认非强制仅空工程兜底，AI 内部入轨不扰动已有画幅。导出参数页首次创建不得再调用 `_apply_manju_portrait_preset`，必须走 `_init_export_panel_from_current_format()` 继承当前画幅，否则打开导出页会把自动画幅覆盖成 9:16/16:9。
 
+- **商店条目「已安装」必须能落到磁盘（§40.89）**：`StoreItem.to_dict()` **不持久化 `local_path`** ⇒ 重载后官方条目恒为 `is_installed=True + local_path=''`。任何「按 local_path 判断要不要清理」的同步逻辑，只要把该 id 放进白名单（`official_ids`）就会永久免疫，于是「显示已安装 + 卸载假成功」。`plugin_store.init_official_items` 现已在文件缺失分支直接 pop 两个字典；连带约束：`_resolve_plugin_path` 对绝对路径必须原样返回（`lstrip("./")` 会砍前导 `/`，而 init 会把绝对值写回模块级 `OFFICIAL_ITEMS` ⇒ 二次同步全判缺失、清理会误删整目录）。
+
 ## 二十五、`.venv312` 已恢复 Python 3.12.10（2026-12-26）
 
 - 🔴 `.venv312` 现在可直接运行：`D:\拾光剪影\.venv312\Scripts\python.exe` = Python 3.12.10，PySide6 6.10.2、torch 2.6.0+cu124（CUDA 可用）、pytest 9.1.1。基础解释器放回 `C:\Users\Administrator\AppData\Local\Programs\Python\Python312`；**没有改 `pyvenv.cfg`、没有重建 venv、没有重装 site-packages**。该目录是工作区外的用户目录，换机/清理后需恢复（可重新用 uv standalone 3.12.10 复制到同路径）。

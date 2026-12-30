@@ -259,11 +259,13 @@
         {
             "id": "plugin-store-catalog",
             "title": "插件商店真实目录",
-            "reason": "仅上架 app/plugins 真实可加载项；已剔除 drama-finder/account-ops 及虚构商品（2026-09-15 用户授权解冻清理）",
+            "reason": "仅上架 app/plugins 真实可加载项；已剔除 drama-finder/account-ops 及虚构商品（2026-09-15 用户授权解冻清理）。｜【2026-12-30 用户授权解冻（用户原话「用户已授权『解冻 plugin-store-catalog』，修复插件商店僵尸条目问题」）】① init_official_items 的「文件不存在」分支由「warning + continue」改为「同步 pop 掉 _items / _installed_items 中的同名残留」——根因：StoreItem.to_dict 不持久化 local_path，重载后残留条目是 is_installed=True + local_path=''，既不在此处覆盖又被 official_ids 白名单免疫，于是永远以「已安装」呈现，点卸载返回成功却无文件可删；② _resolve_plugin_path 对已是绝对路径的入参原样返回（此前 lstrip(\"./\") 会砍掉前导 / ，而 init 会把绝对值写回 item.local_path ⇒ 二次同步全判缺失，配合 ① 会误删整个官方目录）。**未动** OFFICIAL_ITEMS 目录内容、FAKE_OFFICIAL_IDS、第 3 步 stale 白名单、install/uninstall 逻辑（卸载保护 P0-3 另开）。新增回归 app/tests/test_plugin_store_catalog.py 3 项。验证：3 passed · stability clean · ruff 存量棘轮零新增 · 改完 --update 重新上锁。",
             "invariants": [
                 "OFFICIAL_ITEMS 必须能在磁盘找到 local_path",
                 "FAKE_OFFICIAL_IDS 中的虚构条目不得回写商店",
-                "内置插件 is_installed=True"
+                "内置插件 is_installed=True",
+                "本地缺文件的官方条目不得以「已安装」残留（须清出 _items/_installed_items）",
+                "_resolve_plugin_path 对绝对路径必须原样返回（保证重复同步幂等）"
             ],
             "symbols": [
                 {
