@@ -126,6 +126,10 @@
 - 🔴 **冻结区 + 规模顶格决定落点**：`CanvasShell.tsx` 3281/3281、`store.ts` 2544/2544（一行都不能加）、
   `App.tsx` 1972/2000、`editor_module.py` 8759（禁加行）⇒ 新逻辑必须新建文件，
   需要改冻结文件时必须先拿到「解冻 <zone-id>」授权。
+- 🔴 **`extensions_module.py` 也已顶格 2228/2228**（2026-12-30 卸载保护后余 0 行，基线 2198+容差 30）：
+  再往里加逻辑必须先拆行/拆文件。卸载不变量（`plugin_store.uninstall_item`）：`is_official` 拒卸、
+  空 `local_path` 返失败、只删 `plugins/external` 与 `skills/custom` 之内（`_is_inside_dir` 纯词法，不 realpath）。
+  另：`StoreItem.to_dict()` 不落 `local_path` ⇒ 外部插件重启后卸载会报「未记录本地安装路径」，待补持久化。
 - 🔴 **别把 `module_scheduler.py` 接进生成链**：它是模块级 DAG，与「一次生成任务」不同层，
   接错会产生两套优先级。生成侧要加优先级就改 `canvas_gen_jobs.py`。
 - 17 项补齐清单与排期见 `docs/现行技术文档.md` §40.44（2026-12-13）。

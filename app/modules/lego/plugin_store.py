@@ -20,6 +20,22 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _is_inside_dir(path: str, root: str) -> bool:
+    """判断 path 是否位于 root 目录**之内**（纯词法规整，不解析软链）。
+
+    卸载会真删磁盘文件，故删除前必须先确认目标落在插件目录里：
+    local_path 一旦被写成项目根 / 用户目录 / 盘符根，直接 rmtree 就是灾难。
+    只用 abspath（不 realpath）：软链本身可以删，但绝不能顺着软链删到外面去。
+    """
+    if not path or not root:
+        return False
+    target = os.path.normcase(os.path.abspath(path))
+    base = os.path.normcase(os.path.abspath(root))
+    if target == base:  # 目录自身不是「插件条目」，不允许整个删掉
+        return False
+    return target.startswith(base + os.sep)
+
+
 class ItemType(Enum):
     """商品类型"""
     PLUGIN = "plugin"
@@ -347,15 +363,39 @@ class PluginStore:
             return False, f"安装失败: {str(e)}"
     
     def uninstall_item(self, item_id: str) -> Tuple[bool, str]:
-        """卸载商品"""
+        """卸载商品（内置插件拒卸；只删插件目录内的目标）"""
         if item_id not in self._installed_items:
             return False, "未安装"
         
         item = self._installed_items[item_id]
         
+        # 内置插件的 local_path 就是安装包源码目录（app/plugins/...），
+        # 删掉等于删自己，一律拒绝。
+        if item.is_official:
+            logger.warning(f"拒绝卸载内置插件: {item_id}")
+            return False, f"「{item.name}」是内置插件，不支持卸载"
+        
+        local_path = (item.local_path or "").strip()
+        if not local_path:
+            # 修复：此前空路径跳过删除却仍返回「卸载成功」，用户以为文件已删。
+            logger.warning(f"卸载目标缺少 local_path: {item_id}")
+            return False, "该插件未记录本地安装路径，无法卸载（可手动清理 plugins/external）"
+        
+        # 目标必须落在插件目录内，越界路径（项目根/用户目录/盘符根）拒绝删除。
+        if not any(_is_inside_dir(local_path, d) for d in (self._plugins_dir, self._skills_dir)):
+            logger.warning(f"拒绝卸载越界路径: {local_path}（item={item_id}）")
+            return False, "安装路径越界（不在插件目录内），已拒绝删除"
+        
         try:
-            if item.local_path and os.path.exists(item.local_path):
-                shutil.rmtree(item.local_path)
+            if os.path.islink(local_path):
+                os.remove(local_path)       # 软链只删链接本身，不跟进目标
+            elif os.path.isdir(local_path):
+                shutil.rmtree(local_path)
+            elif os.path.exists(local_path):
+                # 单文件插件（.py）不是目录，rmtree 会抛 NotADirectoryError
+                os.remove(local_path)
+            else:
+                logger.warning(f"卸载目标已不存在，仅清理记录: {local_path}")
             
             del self._installed_items[item_id]
             

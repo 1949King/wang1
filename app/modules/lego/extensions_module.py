@@ -885,8 +885,8 @@ class ExtensionsModule(BaseModule, ExtensionsAsyncMixin):
 
                 # 判断是否已安装
                 installed = it.is_installed
-                btn_text = "已安装" if installed else "安装"
-                btn_color = "#555" if installed else "#7c3aed"
+                btn_text = ("内置" if it.is_official else "已安装") if installed else "安装"
+                btn_color = ("#333" if it.is_official else "#555") if installed else "#7c3aed"
                 callback = (lambda checked, iid=it.id: self._install_store_item(iid)) if not installed \
                     else (lambda checked, iid=it.id: self._uninstall_store_item(iid))
 
@@ -1669,9 +1669,15 @@ class ExtensionsModule(BaseModule, ExtensionsAsyncMixin):
             QMessageBox.warning(self, "打开插件界面失败", str(e))
 
     def _uninstall_store_item(self, item_id: str):
-        """卸载已安装的商店插件"""
+        """卸载已安装的商店插件（二次确认；内置插件不支持卸载）"""
         if not self._store:
             QMessageBox.warning(self, "卸载失败", "插件商店未就绪")
+            return
+        item = self._store.get_item(item_id)
+        if item is not None and item.is_official:
+            QMessageBox.information(self, "内置插件", "内置插件不支持卸载")
+            return
+        if QMessageBox.question(self, "确认卸载", f"卸载「{getattr(item, 'name', item_id)}」会删除本地文件，确定继续？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         try:
             ok, msg = self._store.uninstall_item(item_id)
