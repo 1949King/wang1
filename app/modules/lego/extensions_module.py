@@ -20,6 +20,7 @@
 import json
 import os
 import logging
+import threading
 from typing import Dict, List, Any, Optional
 
 from PySide6.QtWidgets import (
