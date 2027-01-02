@@ -277,3 +277,9 @@
 - 🔴 `.venv312` 现在可直接运行：`D:\拾光剪影\.venv312\Scripts\python.exe` = Python 3.12.10，PySide6 6.10.2、torch 2.6.0+cu124（CUDA 可用）、pytest 9.1.1。基础解释器放回 `C:\Users\Administrator\AppData\Local\Programs\Python\Python312`；**没有改 `pyvenv.cfg`、没有重建 venv、没有重装 site-packages**。该目录是工作区外的用户目录，换机/清理后需恢复（可重新用 uv standalone 3.12.10 复制到同路径）。
 - 官方 python.org 安装器在本机静默安装会 0x80070005；uv 0.14.0 的 `uv python install 3.12.10 --install-dir .workbuddy\tmp\uv-python --no-bin --no-registry` 可成功（UV_CACHE_DIR 放工作区）。`.workbuddy\tmp` 留存 installer/uv/standalone。
 - 正式回归请用 `.venv312\Scripts\python.exe -m pytest`（标准 12 文件回归 114 passed in 3.06s）；`.workbuddy\tmp\py314-pytest` 的 3.14 应急副本不要再当正式环境。bundled ffmpeg 8.0.1 在非交互 stdin 管道下配合 filter 链可能挂起，单条命令加 `-nostdin` 或使用系统 ffmpeg 9.0 可避免（环境差异，非本轮代码）。
+
+## 二十六、远端沙箱重克隆与持久化铁律（2027-01-02 实测）
+
+- 🔴 **「重启后工作区回退」的直接机制是平台重新浅克隆，不是项目自己重启**：环境为 Kata 沙箱 VM；新沙箱启动后平台初始化 job 固定执行 `git clone --progress --depth=1 -b main https://github.com/1949King/wang1 /workspace`，再 `git checkout -b trae/agent-<随机>`（2027-01-02 实测 15:43:05 内核启动、15:46:30 clone、15:47:17 建分支）。`--depth=1` 只拉 main，其他分支提交不在本地；`/tmp` 随旧 VM 消失。
+- 🔴 **成果要跨会话存续必须推到远端分支**：只留在本地提交、未提交修改或 `/tmp` 的内容在沙箱重建后会丢。推荐经用户授权推到专用远端分支，并把分支名记入记忆。2027-01-02 核实远端 `origin/trae/agent-fF9fS2`（tip `bf445935`）仍包含胶囊设计四个提交 `75e25423 → c8d1ee31 → 8d0e8b2b → cd723404`；最后一次 §7.13（Agent=搭建+结果汇报）当时未提交，需按会话补丁重放并推远端。
+- **恢复纪律**：只按精确文件路径 `git restore` 恢复需要的设计文件，不用 `reset --hard`，不覆盖当前工作区里已有的 `.trae-html-share-packages` 变动。详细时间线与 VM/OOM 证据边界见 `.workbuddy/memory/2027-01-02.md`。
